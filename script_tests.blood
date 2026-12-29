@@ -316,3 +316,111 @@ test "script shapes stay value-free" {
     assert !sg.contains("secret.db")
     assert !sg.contains("private_table")
 }
+test "python sqlite cursor and chained bindings are read" {
+    let chained = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:db?mode=ro\", uri=True)\nprint(con.execute(\"SELECT 1\").fetchall())\nPY"
+    let sc_chained = seg_script(chained)
+    assert sc_chained.effect == .Read
+    assert !sc_chained.opaque
+    assert sc_chained.signals.sqlite_read
+    assert !sc_chained.signals.unknown
+    assert script_shape(sc_chained) == "py:hd:q:sr"
+
+    let cursor = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:db?mode=ro\", uri=True)\ncur = con.cursor()\ncur.execute(\"SELECT 1\")\nPY"
+    let sc_cursor = seg_script(cursor)
+    assert sc_cursor.effect == .Read
+    assert !sc_cursor.opaque
+    assert sc_cursor.signals.sqlite_read
+    assert script_shape(sc_cursor) == "py:hd:q:sr"
+
+    let full = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:/tmp/demo.db?mode=ro\", uri=True)\ncur = con.cursor()\nfor (name, sql) in cur.execute(\"SELECT name, sql FROM sqlite_master WHERE type='table'\"):\n    print(name, sql)\nfor (name,) in cur.execute(\"SELECT name FROM sqlite_master WHERE type='table'\"):\n    print(name)\ncur.execute(\"SELECT 1\")\nprint(cur.fetchall())\nPY"
+    let sc_full = seg_script(full)
+    assert sc_full.effect == .Read
+    assert !sc_full.opaque
+    assert sc_full.signals.sqlite_read
+    assert !sc_full.signals.unknown
+    assert script_shape(sc_full) == "py:hd:q:sr"
+    let a_full = parse_shell_action(full)
+    assert a_full.effect == .Read
+    assert !a_full.has_opaque
+    assert segment_shape(a_full.segments[0]).contains("s=py:hd:q:sr")
+
+    let local = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"db.sqlite\")\ncur = con.cursor()\ncur.execute(\"SELECT 1\")\nPY"
+    let sc_local = seg_script(local)
+    assert sc_local.effect == .Local
+    assert !sc_local.opaque
+    assert sc_local.signals.sqlite_read
+    assert sc_local.signals.file_write
+    assert script_shape(sc_local) == "py:hd:q:fw+sr"
+
+    let rows = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:db?mode=ro\", uri=True)\ncur = con.cursor()\nrows = cur.execute(\"SELECT 1\").fetchall()\nfor row in rows:\n    print(row)\ncur.close()\nPY"
+    let sc_rows = seg_script(rows)
+    assert sc_rows.effect == .Read
+    assert !sc_rows.opaque
+    assert sc_rows.signals.sqlite_read
+}
+
+test "python malformed and unresolved scripts fail closed" {
+    let cases: [str; 8] = [
+        "python3 - <<'PY'\nx = 1 +\nPY",
+        "python3 - <<'PY'\nx =\nPY",
+        "python3 - <<'PY'\nx = 1,\nPY",
+        "python3 - <<'PY'\nx = 1\nx = x.\nPY",
+        "python3 - <<'PY'\nif True:\nPY",
+        "python3 - <<'PY'\ngit push\nPY",
+        "python3 - <<'PY'\nprint len\nPY",
+        "python3 - <<'PY'\nprint(missing_name)\nPY",
+    ]
+    for cmd in cases {
+        let sc = seg_script(cmd)
+        assert sc.effect == .Destroy
+        assert sc.opaque
+        assert sc.signals.unknown
+    }
+
+    let unknown_call = "python3 - <<'PY'\nmissing_name.fetchall()\nPY"
+    let sc_uc = seg_script(unknown_call)
+    assert sc_uc.effect == .Destroy
+    assert sc_uc.opaque
+    assert sc_uc.signals.unknown
+
+    let unknown_assign = "python3 - <<'PY'\nx = missing_value\nPY"
+    let sc_ua = seg_script(unknown_assign)
+    assert sc_ua.effect == .Destroy
+    assert sc_ua.opaque
+}
+
+test "python common valid constructs stay resolved" {
+    let cmd = "python3 - <<'PY'\nimport json\nimport sqlite3\nfrom pathlib import Path\nclass Store:\n    def __init__(self, path):\n        self.path = path\n    def names(self, items):\n        return [str(x).strip() for x in items if x]\ndef helper(a, b=1, *args, **kwargs):\n    total = a + b\n    if total > 0:\n        return f\"value={total}\"\n    return \"none\"\nx = {\"a\": [1, 2, 3]}\ny = (1, 2)\nz = {n for n in range(3)}\nwith open(\"in.txt\") as f:\n    data = f.read()\nwhile x:\n    break\nprint(helper(1), data, y, z)\nPY"
+    let sc = seg_script(cmd)
+    assert sc.effect == .Read
+    assert !sc.opaque
+    assert !sc.signals.unknown
+    assert sc.signals.file_read
+    assert script_shape(sc) == "py:hd:q:fr"
+}
+
+test "python sqlite cursor sql effects commit and rollback" {
+    let ins = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"db.sqlite\")\ncur = con.cursor()\ncur.execute(\"INSERT INTO t VALUES (1)\")\ncon.commit()\nPY"
+    let sc_ins = seg_script(ins)
+    assert sc_ins.effect == .Local
+    assert !sc_ins.opaque
+    assert sc_ins.signals.sqlite_write
+
+    let del = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"db.sqlite\")\ncur = con.cursor()\ncur.execute(\"DELETE FROM t\")\nPY"
+    let sc_del = seg_script(del)
+    assert sc_del.effect == .Destroy
+    assert sc_del.signals.delete
+    assert sc_del.signals.sqlite_write
+
+    let dynsql = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:db?mode=ro\", uri=True)\ncur = con.cursor()\nq = \"SELECT 1\"\ncur.execute(q)\nPY"
+    let sc_dyn = seg_script(dynsql)
+    assert sc_dyn.effect == .Destroy
+    assert sc_dyn.opaque
+    assert sc_dyn.signals.unknown
+
+    let rb = "python3 - <<'PY'\nimport sqlite3\ncon = sqlite3.connect(\"file:db?mode=ro\", uri=True)\ncon.rollback()\ncon.close()\nPY"
+    let sc_rb = seg_script(rb)
+    assert sc_rb.effect == .Read
+    assert !sc_rb.opaque
+    assert sc_rb.signals.sqlite_read
+}

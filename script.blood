@@ -110,6 +110,8 @@ fn sh_py_analyze(form: ScriptForm, quoted: bool, source: str, source_len: u64) -
     }
     let st = sh_py_new_state()
     sh_py_collect_imports(mut st, lex.toks)
+    sh_py_collect_defs(mut st, lex.toks)
+    sh_py_validate(mut st, lex.toks)
     sh_py_scan_calls(mut st, lex.toks)
     let signals = ScriptSignals {
         file_read: st.file_read,

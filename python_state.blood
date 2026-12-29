@@ -252,34 +252,78 @@ fn sh_py_call_name(tokens: Vec<PyTok>, start: u64, end: u64) -> str {
     out
 }
 
-fn sh_py_handle_call(mut st: PyState, name: str, method_expr: bool,
+fn sh_py_expr_start(tokens: Vec<PyTok>, end: u64) -> u64 {
+    let j = end
+    let moved = true
+    while moved {
+        moved = false
+        let tok = tokens[j]
+        if tok.kind == 'p' && (tok.text == ")" || tok.text == "]" || tok.text == "}") {
+            let o = sh_py_match_open(tokens, j)
+            if o > 0 && tokens[o - 1].kind == 'i' && !sh_py_is_keyword(tokens[o - 1].text) {
+                j = o - 1
+                moved = true
+            } else {
+                return o
+            }
+        }
+        while j >= 2 && tokens[j - 1].kind == 'p' && tokens[j - 1].text == "."
+            && tokens[j - 2].kind == 'i' && !sh_py_is_keyword(tokens[j - 2].text) {
+            j -= 2
+            moved = true
+        }
+        if j >= 2 && tokens[j - 1].kind == 'p' && tokens[j - 1].text == "."
+            && tokens[j - 2].kind == 'p' && tokens[j - 2].text == ")" {
+            j = sh_py_expr_start(tokens, j - 2)
+            moved = true
+        }
+    }
+    j
+}
+
+fn sh_py_handle_call(mut st: PyState, name: str, method_expr: bool, receiver_kind: str,
     tokens: Vec<PyTok>, a: u64, b: u64) {
     if method_expr {
         let m = sh_py_last_segment(name)
-        sh_py_apply_method(mut st, m, tokens, a, b)
+        if receiver_kind == "" {
+            sh_py_mark_opaque(mut st)
+            return
+        }
+        sh_py_apply_receiver_method(mut st, receiver_kind, m, tokens, a, b)
         return
     }
     if !name.contains(".") {
         if sh_py_has_local(st, name) { return }
         let btarget = sh_py_binding(st, name)
         if btarget != "" {
+            if btarget.starts_with("$$") {
+                sh_py_mark_opaque(mut st)
+                return
+            }
             sh_py_apply_target(mut st, btarget, tokens, a, b)
         } else {
             sh_py_apply_target(mut st, name, tokens, a, b)
         }
         return
     }
-    let pos = name.rfind(".") ?? 0
+    let pos = name.find(".") ?? 0
     let first = sub_copy(name, 0, pos)
     let rest = sub_copy(name, pos, name.len())
     let btarget = sh_py_binding(st, first)
     if btarget != "" {
+        if btarget.starts_with("$$") {
+            sh_py_apply_receiver_method(mut st, btarget, sh_py_last_segment(name), tokens, a, b)
+            return
+        }
         let combined = "${btarget}${rest}"
         sh_py_apply_target(mut st, combined, tokens, a, b)
         return
     }
-    let m = sh_py_last_segment(name)
-    sh_py_apply_method(mut st, m, tokens, a, b)
+    if sh_py_has_local(st, first) || sh_py_is_builtin(first) {
+        sh_py_apply_receiver_method(mut st, SH_PY_KIND_VALUE, sh_py_last_segment(name), tokens, a, b)
+        return
+    }
+    sh_py_mark_opaque(mut st)
 }
 
 fn sh_py_scan_calls(mut st: PyState, tokens: Vec<PyTok>) {
@@ -297,10 +341,576 @@ fn sh_py_scan_calls(mut st: PyState, tokens: Vec<PyTok>) {
                 let name = sh_py_call_name(tokens, start, i)
                 let method_expr = start > 0 && tokens[start - 1].kind == 'p'
                     && tokens[start - 1].text == "."
+                let receiver_kind = if method_expr {
+                    let rs = sh_py_expr_start(tokens, i - 2)
+                    sh_py_expr_result_kind(st, tokens, rs, i - 1)
+                } else {
+                    ""
+                }
                 let rparen = sh_py_match_paren(tokens, i + 1)
-                sh_py_handle_call(mut st, name, method_expr, tokens, i + 2, rparen)
+                sh_py_handle_call(mut st, name, method_expr, receiver_kind, tokens, i + 2, rparen)
             }
         }
         i += 1
     }
+}
+const SH_PY_KIND_CONN: str = "$$sqlite.conn"
+const SH_PY_KIND_CURSOR: str = "$$sqlite.cursor"
+const SH_PY_KIND_RESULT: str = "$$sqlite.result"
+const SH_PY_KIND_VALUE: str = "$$value"
+const SH_PY_KIND_FILE: str = "$$file"
+const SH_PY_KIND_PATH: str = "$$path"
+
+fn sh_py_is_builtin(name: str) -> bool {
+    in_words([
+        "print", "len", "range", "str", "int", "float", "bool", "list", "dict", "set",
+        "tuple", "sum", "min", "max", "sorted", "enumerate", "zip", "map", "filter",
+        "any", "all", "abs", "round", "repr", "isinstance", "issubclass", "format",
+        "chr", "ord", "hex", "bin", "oct", "bytes", "bytearray", "frozenset", "reversed",
+        "slice", "iter", "next", "pow", "hash", "divmod", "callable", "ascii", "input",
+        "type", "id", "object", "super", "open", "eval", "exec", "compile", "__import__",
+        "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint",
+        "complex", "memoryview", "property", "staticmethod", "classmethod",
+        "Exception", "BaseException", "ValueError", "TypeError", "KeyError", "IndexError",
+        "OSError", "IOError", "RuntimeError", "StopIteration", "AttributeError",
+        "NameError", "ZeroDivisionError", "ImportError", "ModuleNotFoundError",
+        "NotImplementedError", "FileNotFoundError", "PermissionError", "SystemExit",
+        "KeyboardInterrupt", "AssertionError", "LookupError", "ArithmeticError",
+        "BufferError", "MemoryError", "UnicodeError", "UnicodeDecodeError",
+        "UnicodeEncodeError", "ConnectionError", "TimeoutError", "Warning",
+        "UserWarning", "DeprecationWarning", "__name__", "__file__", "__doc__",
+        "__package__", "__builtins__", "__spec__", "__loader__", "__annotations__",
+    ], name)
+}
+
+fn sh_py_is_defined(st: PyState, name: str) -> bool {
+    if sh_py_has_local(st, name) { return true }
+    if sh_py_binding(st, name) != "" { return true }
+    sh_py_is_builtin(name)
+}
+
+fn sh_py_add_local(mut st: PyState, name: str) {
+    if name == "" { return }
+    if !sh_py_has_local(st, name) { st.local_names.push(name.clone()) }
+}
+
+fn sh_py_set_binding(mut st: PyState, name: str, target: str) {
+    let i: u64 = 0
+    while i < st.bindings.len() {
+        if st.bindings[i].local == name {
+            st.bindings[i].target = target.clone()
+            return
+        }
+        i += 1
+    }
+    st.bindings.push(PyBinding { local: name.clone(), target: target.clone() })
+}
+
+fn sh_py_match_open(tokens: Vec<PyTok>, rparen: u64) -> u64 {
+    let depth: u64 = 0
+    let k = rparen
+    let done = false
+    while !done {
+        if tokens[k].kind == 'p' {
+            let t = tokens[k].text
+            if t == ")" || t == "]" || t == "}" {
+                depth += 1
+            } else if t == "(" || t == "[" || t == "{" {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 { return k }
+            }
+        }
+        if k == 0 { done = true } else { k -= 1 }
+    }
+    0
+}
+
+fn sh_py_method_result_kind(receiver: str, m: str) -> str {
+    if receiver == "sqlite3" && m == "connect" { return SH_PY_KIND_CONN }
+    if receiver == SH_PY_KIND_CONN && m == "cursor" { return SH_PY_KIND_CURSOR }
+    if (receiver == SH_PY_KIND_CONN || receiver == SH_PY_KIND_CURSOR)
+        && in_words(["execute", "executemany", "executescript"], m) {
+        return SH_PY_KIND_RESULT
+    }
+    if (receiver == SH_PY_KIND_CURSOR || receiver == SH_PY_KIND_RESULT)
+        && in_words(["fetchone", "fetchall", "fetchmany"], m) {
+        return SH_PY_KIND_VALUE
+    }
+    if (receiver == SH_PY_KIND_CONN || receiver == SH_PY_KIND_CURSOR
+        || receiver == SH_PY_KIND_RESULT) && in_words(["commit", "rollback", "close"], m) {
+        return SH_PY_KIND_VALUE
+    }
+    if receiver == "pathlib" && in_words(["Path", "PurePath", "PosixPath", "WindowsPath",
+        "PurePosixPath", "PureWindowsPath"], m) {
+        return SH_PY_KIND_PATH
+    }
+    if receiver == "io" && m == "open" { return SH_PY_KIND_FILE }
+    if receiver == "builtins" && m == "open" { return SH_PY_KIND_FILE }
+    if receiver != "" { return SH_PY_KIND_VALUE }
+    ""
+}
+
+fn sh_py_name_kind(st: PyState, name: str) -> str {
+    if name == "" { return "" }
+    if name.contains(".") {
+        let pos = name.find(".") ?? 0
+        let first = sub_copy(name, 0, pos)
+        let btarget = sh_py_binding(st, first)
+        if btarget != "" {
+            if btarget.starts_with("$$") { return SH_PY_KIND_VALUE }
+            let rest = sub_copy(name, pos, name.len())
+            return "${btarget}${rest}"
+        }
+        if sh_py_has_local(st, first) || sh_py_is_builtin(first) || sh_py_is_keyword(first) {
+            return SH_PY_KIND_VALUE
+        }
+        return ""
+    }
+    let bt = sh_py_binding(st, name)
+    if bt != "" { return bt }
+    if sh_py_has_local(st, name) || sh_py_is_builtin(name) || sh_py_is_keyword(name) {
+        return SH_PY_KIND_VALUE
+    }
+    ""
+}
+
+fn sh_py_call_result_kind(st: PyState, name: str) -> str {
+    if name == "" { return "" }
+    if name == "open" || name == "builtins.open" || name == "io.open" {
+        return SH_PY_KIND_FILE
+    }
+    if name.contains(".") {
+        let pos = name.find(".") ?? 0
+        let first = sub_copy(name, 0, pos)
+        let btarget = sh_py_binding(st, first)
+        if btarget != "" {
+            if btarget.starts_with("$$") {
+                return sh_py_method_result_kind(btarget, sh_py_last_segment(name))
+            }
+            let rest = sub_copy(name, pos, name.len())
+            let combined = "${btarget}${rest}"
+            if sh_py_target_under(combined, "sqlite3")
+                && sh_py_last_segment(combined) == "connect" {
+                return SH_PY_KIND_CONN
+            }
+            if sh_py_target_under(combined, "pathlib")
+                && in_words(["Path", "PurePath", "PosixPath", "WindowsPath",
+                    "PurePosixPath", "PureWindowsPath"], sh_py_last_segment(combined)) {
+                return SH_PY_KIND_PATH
+            }
+            return SH_PY_KIND_VALUE
+        }
+        if sh_py_has_local(st, first) || sh_py_is_builtin(first) {
+            return SH_PY_KIND_VALUE
+        }
+        return ""
+    }
+    let bt = sh_py_binding(st, name)
+    if bt != "" {
+        if bt.starts_with("$$") { return SH_PY_KIND_VALUE }
+        if sh_py_target_under(bt, "pathlib")
+            && in_words(["Path", "PurePath", "PosixPath", "WindowsPath",
+                "PurePosixPath", "PureWindowsPath"], sh_py_last_segment(bt)) {
+            return SH_PY_KIND_PATH
+        }
+        return SH_PY_KIND_VALUE
+    }
+    if sh_py_has_local(st, name) || sh_py_is_builtin(name) { return SH_PY_KIND_VALUE }
+    ""
+}
+
+fn sh_py_expr_result_kind(st: PyState, tokens: Vec<PyTok>, a: u64, b: u64) -> str {
+    let start = a
+    let end = b
+    while end > start && tokens[end - 1].kind == 'p' && tokens[end - 1].text == "\n" {
+        end -= 1
+    }
+    while start < end && tokens[start].kind == 'p' && tokens[start].text == "\n" {
+        start += 1
+    }
+    if start >= end { return "" }
+    if tokens[start].kind == 'p' && tokens[start].text == "("
+        && tokens[end - 1].kind == 'p' && tokens[end - 1].text == ")" {
+        let m = sh_py_match_paren(tokens, start)
+        if m == end - 1 { return sh_py_expr_result_kind(st, tokens, start + 1, end - 1) }
+    }
+    let last = end - 1
+    if tokens[last].kind == 'p' && tokens[last].text == ")" {
+        let lparen = sh_py_match_open(tokens, last)
+        if lparen > start && tokens[lparen - 1].kind == 'i'
+            && !sh_py_is_keyword(tokens[lparen - 1].text) {
+            let cend = lparen - 1
+            if cend > start && tokens[cend - 1].kind == 'p' && tokens[cend - 1].text == "." {
+                let recv_kind = sh_py_expr_result_kind(st, tokens, start, cend - 1)
+                return sh_py_method_result_kind(recv_kind, tokens[cend].text)
+            }
+            let cstart = sh_py_chain_start(tokens, cend)
+            let s = if cstart < start { start } else { cstart }
+            let name = sh_py_call_name(tokens, s, cend)
+            return sh_py_call_result_kind(st, name)
+        }
+        return SH_PY_KIND_VALUE
+    }
+    if tokens[last].kind == 'i' {
+        let s = last
+        while s >= 2 && tokens[s - 1].kind == 'p' && tokens[s - 1].text == "."
+            && tokens[s - 2].kind == 'i' {
+            s -= 2
+        }
+        let ss = if s < start { start } else { s }
+        let name = sh_py_call_name(tokens, ss, last)
+        return sh_py_name_kind(st, name)
+    }
+    if tokens[last].kind == 's' || tokens[last].kind == 'f' || tokens[last].kind == 'n' {
+        return SH_PY_KIND_VALUE
+    }
+    ""
+}
+
+fn sh_py_is_assign_eq(tokens: Vec<PyTok>, i: u64) -> bool {
+    if tokens[i].kind != 'p' || tokens[i].text != "=" { return false }
+    if i > 0 && tokens[i - 1].kind == 'p' {
+        let p = tokens[i - 1].text
+        if p == "=" || p == "!" || p == "<" || p == ">" || p == ":" { return false }
+    }
+    if i + 1 < tokens.len() && tokens[i + 1].kind == 'p' && tokens[i + 1].text == "=" {
+        return false
+    }
+    true
+}
+
+fn sh_py_assignment_stmt_compound(tokens: Vec<PyTok>, stmt_start: u64) -> bool {
+    if stmt_start >= tokens.len() || tokens[stmt_start].kind != 'i' { return false }
+    let w = tokens[stmt_start].text
+    if w == "async" {
+        if stmt_start + 1 < tokens.len() && tokens[stmt_start + 1].kind == 'i'
+            && in_words(["def", "for", "with"], tokens[stmt_start + 1].text) {
+            return true
+        }
+    }
+    in_words(["if", "elif", "else", "for", "while", "with", "try", "except", "finally",
+        "def", "class"], w)
+}
+
+fn sh_py_handle_assignment(mut st: PyState, tokens: Vec<PyTok>, stmt_start: u64, eq: u64) {
+    let compound = sh_py_assignment_stmt_compound(tokens, stmt_start)
+    let first_colon: Option<u64> = .None
+    let last_colon: Option<u64> = .None
+    let depth: u64 = 0
+    let j = stmt_start
+    while j < eq {
+        let tok = tokens[j]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if t == ":" && depth == 0 {
+                if first_colon is .None { first_colon = .Some(j) }
+                last_colon = .Some(j)
+            }
+        }
+        j += 1
+    }
+    let tstart = if compound && last_colon is .Some(c) { c + 1 } else { stmt_start }
+    let tend = if !compound && first_colon is .Some(c) { c } else { eq }
+    if tstart >= tend { return }
+    let names: Vec<str> = []
+    let valid = true
+    let ident_count: u64 = 0
+    let comma = false
+    let k = tstart
+    while k < tend {
+        let tok = tokens[k]
+        if tok.kind == 'i' && !sh_py_is_keyword(tok.text) {
+            names.push(tok.text.clone())
+            ident_count += 1
+        } else if tok.kind == 'p' && (tok.text == "," || tok.text == "(" || tok.text == ")") {
+            if tok.text == "," { comma = true }
+        } else {
+            valid = false
+        }
+        k += 1
+    }
+    if !valid { return }
+    for n in names { sh_py_add_local(mut st, n) }
+    if ident_count != 1 || comma { return }
+    let rhs_end = sh_py_rhs_end(tokens, eq + 1)
+    let kind = sh_py_expr_result_kind(st, tokens, eq + 1, rhs_end)
+    let target = if kind == "" { SH_PY_KIND_VALUE } else { kind }
+    sh_py_set_binding(mut st, names[0], target)
+}
+
+fn sh_py_rhs_end(tokens: Vec<PyTok>, start: u64) -> u64 {
+    let depth: u64 = 0
+    let j = start
+    while j < tokens.len() {
+        let tok = tokens[j]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && (t == "\n" || t == ";") { return j }
+        }
+        j += 1
+    }
+    j
+}
+
+fn sh_py_collect_params(mut st: PyState, tokens: Vec<PyTok>, at: u64) {
+    let rparen = sh_py_match_paren(tokens, at)
+    let depth: u64 = 0
+    let expect = true
+    let j = at + 1
+    while j < rparen {
+        let tok = tokens[j]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && t == "," { expect = true }
+            else if depth == 0 && (t == "=" || t == ":") { expect = false }
+        } else if tok.kind == 'i' && depth == 0 && expect && !sh_py_is_keyword(tok.text) {
+            sh_py_add_local(mut st, tok.text)
+            expect = false
+        }
+        j += 1
+    }
+}
+
+fn sh_py_collect_lambda_params(mut st: PyState, tokens: Vec<PyTok>, at: u64) {
+    let depth: u64 = 0
+    let expect = true
+    let j = at
+    while j < tokens.len() {
+        let tok = tokens[j]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && t == ":" { return }
+            else if depth == 0 && t == "," { expect = true }
+            else if depth == 0 && t == "=" { expect = false }
+        } else if tok.kind == 'i' && depth == 0 && expect && !sh_py_is_keyword(tok.text) {
+            sh_py_add_local(mut st, tok.text)
+            expect = false
+        }
+        j += 1
+    }
+}
+
+fn sh_py_collect_for_targets(mut st: PyState, tokens: Vec<PyTok>, at: u64) {
+    let depth: u64 = 0
+    let j = at + 1
+    while j < tokens.len() {
+        let tok = tokens[j]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && (t == "\n" || t == ";") { return }
+        }
+        if depth == 0 && tok.kind == 'i' && tok.text == "in" { return }
+        if tok.kind == 'i' && !sh_py_is_keyword(tok.text) {
+            sh_py_add_local(mut st, tok.text)
+        }
+        j += 1
+    }
+}
+
+fn sh_py_collect_defs(mut st: PyState, tokens: Vec<PyTok>) {
+    let depth: u64 = 0
+    let stmt_start: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == 'p' {
+            let t = tok.text
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && (t == "\n" || t == ";") { stmt_start = i + 1 }
+            else if t == "=" && depth == 0 && sh_py_is_assign_eq(tokens, i) {
+                sh_py_handle_assignment(mut st, tokens, stmt_start, i)
+            }
+            i += 1
+            continue
+        }
+        if tok.kind == 'i' {
+            let w = tok.text
+            if w == "def" {
+                if i + 2 < tokens.len() && tokens[i + 2].kind == 'p' && tokens[i + 2].text == "(" {
+                    sh_py_collect_params(mut st, tokens, i + 2)
+                }
+            } else if w == "for" {
+                sh_py_collect_for_targets(mut st, tokens, i)
+            } else if w == "as" {
+                if i + 1 < tokens.len() && tokens[i + 1].kind == 'i'
+                    && !sh_py_is_keyword(tokens[i + 1].text) {
+                    sh_py_add_local(mut st, tokens[i + 1].text)
+                }
+            } else if w == "global" || w == "nonlocal" {
+                let j = i + 1
+                while j < tokens.len()
+                    && !(tokens[j].kind == 'p'
+                        && (tokens[j].text == "\n" || tokens[j].text == ";")) {
+                    if tokens[j].kind == 'i' && !sh_py_is_keyword(tokens[j].text) {
+                        sh_py_add_local(mut st, tokens[j].text)
+                    }
+                    j += 1
+                }
+            } else if w == "lambda" {
+                sh_py_collect_lambda_params(mut st, tokens, i + 1)
+            }
+        }
+        i += 1
+    }
+}
+
+fn sh_py_check_stmt_tail(mut st: PyState, tokens: Vec<PyTok>, last: u64, at_eof: bool) {
+    let tok = tokens[last]
+    if tok.kind != 'p' { return }
+    let t = tok.text
+    if t == "+" || t == "-" || t == "*" || t == "/" || t == "%" || t == "="
+        || t == "<" || t == ">" || t == "&" || t == "|" || t == "^" || t == "~"
+        || t == "!" || t == "@" || t == "," || t == "." {
+        sh_py_mark_opaque(mut st)
+    } else if t == ":" && at_eof {
+        sh_py_mark_opaque(mut st)
+    }
+}
+
+fn sh_py_check_statements(mut st: PyState, tokens: Vec<PyTok>) {
+    let depth: u64 = 0
+    let stmt_start: u64 = 0
+    let last_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let t = if tok.kind == 'p' { tok.text } else { "" }
+        let boundary = depth == 0 && tok.kind == 'p' && (t == "\n" || t == ";")
+        if tok.kind == 'p' {
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        }
+        if boundary {
+            if last_idx is .Some(li) {
+                let allow_star = tokens[li].kind == 'p' && tokens[li].text == "*"
+                    && stmt_start < tokens.len() && tokens[stmt_start].kind == 'i'
+                    && tokens[stmt_start].text == "from"
+                if !allow_star { sh_py_check_stmt_tail(mut st, tokens, li, false) }
+            }
+            stmt_start = i + 1
+            last_idx = .None
+        } else if !(tok.kind == 'p' && t == "\n") {
+            last_idx = .Some(i)
+        }
+        i += 1
+    }
+    if last_idx is .Some(li) {
+        let allow_star = tokens[li].kind == 'p' && tokens[li].text == "*"
+            && stmt_start < tokens.len() && tokens[stmt_start].kind == 'i'
+            && tokens[stmt_start].text == "from"
+        if !allow_star { sh_py_check_stmt_tail(mut st, tokens, li, true) }
+    }
+    // A colon at the very end of the script has no body.
+    let k = tokens.len()
+    let done = false
+    while k > 0 && !done {
+        let idx = k - 1
+        let tok = tokens[idx]
+        if tok.kind == 'p' && tok.text == "\n" {
+            k -= 1
+        } else {
+            done = true
+            if tok.kind == 'p' && tok.text == ":" { sh_py_mark_opaque(mut st) }
+        }
+    }
+}
+
+fn sh_py_is_primary(tok: PyTok) -> bool {
+    if tok.kind == 's' || tok.kind == 'f' || tok.kind == 'n' { return true }
+    tok.kind == 'i' && !sh_py_is_keyword(tok.text)
+}
+
+fn sh_py_check_adjacent(mut st: PyState, tokens: Vec<PyTok>) {
+    let prev: Option<u64> = .None
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == 'p' && (tok.text == "\n" || tok.text == ";") {
+            prev = .None
+            i += 1
+            continue
+        }
+        if sh_py_is_primary(tok) {
+            if prev is .Some(pi) && sh_py_is_primary(tokens[pi]) {
+                sh_py_mark_opaque(mut st)
+            }
+        }
+        prev = .Some(i)
+        i += 1
+    }
+}
+
+fn sh_py_is_kwarg_name(tokens: Vec<PyTok>, i: u64) -> bool {
+    if i + 1 >= tokens.len() { return false }
+    if tokens[i + 1].kind != 'p' || tokens[i + 1].text != "=" { return false }
+    if i + 2 < tokens.len() && tokens[i + 2].kind == 'p' && tokens[i + 2].text == "=" {
+        return false
+    }
+    true
+}
+
+fn sh_py_check_identifiers(mut st: PyState, tokens: Vec<PyTok>) {
+    let depth: u64 = 0
+    let skip_import = false
+    let import_depth: u64 = 0
+    let last_sig: Option<u64> = .None
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let t = if tok.kind == 'p' { tok.text } else { "" }
+        if tok.kind == 'p' {
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        }
+        if skip_import {
+            if depth == import_depth && tok.kind == 'p' && (t == "\n" || t == ";") {
+                skip_import = false
+                last_sig = .None
+                i += 1
+                continue
+            }
+            if tok.kind == 'p' && t != "\n" { last_sig = .Some(i) }
+            i += 1
+            continue
+        }
+        if tok.kind == 'p' && (t == "\n" || t == ";") {
+            last_sig = .None
+            i += 1
+            continue
+        }
+        if tok.kind == 'i' && (tok.text == "import" || tok.text == "from") {
+            skip_import = true
+            import_depth = depth
+            last_sig = .Some(i)
+            i += 1
+            continue
+        }
+        if tok.kind == 'i' && !sh_py_is_keyword(tok.text) {
+            let after_dot = last_sig is .Some(pi)
+                && tokens[pi].kind == 'p' && tokens[pi].text == "."
+            if !after_dot && !sh_py_is_kwarg_name(tokens, i)
+                && !sh_py_is_defined(st, tok.text) {
+                sh_py_mark_opaque(mut st)
+            }
+        }
+        last_sig = .Some(i)
+        i += 1
+    }
+}
+
+fn sh_py_validate(mut st: PyState, tokens: Vec<PyTok>) {
+    sh_py_check_statements(mut st, tokens)
+    sh_py_check_adjacent(mut st, tokens)
+    sh_py_check_identifiers(mut st, tokens)
 }

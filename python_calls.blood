@@ -165,6 +165,57 @@ fn sh_py_apply_tempfile_method(mut st: PyState, m: str) {
     sh_py_mark_opaque(mut st)
 }
 
+fn sh_py_apply_receiver_method(mut st: PyState, kind: str, m: str,
+    tokens: Vec<PyTok>, a: u64, b: u64) {
+    if in_words(["execute", "executemany", "executescript"], m) {
+        if kind == SH_PY_KIND_CONN || kind == SH_PY_KIND_CURSOR {
+            sh_py_sql_call(mut st, tokens, a, b)
+        } else {
+            sh_py_mark_opaque(mut st)
+        }
+        return
+    }
+    if m == "cursor" {
+        if kind == SH_PY_KIND_CONN { return }
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    if in_words(["fetchone", "fetchall", "fetchmany"], m) {
+        if kind == SH_PY_KIND_CURSOR || kind == SH_PY_KIND_RESULT {
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    if m == "commit" {
+        if kind == SH_PY_KIND_CONN {
+            sh_py_raise(mut st, .Local)
+            return
+        }
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    if m == "rollback" {
+        if kind == SH_PY_KIND_CONN { return }
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    if m == "close" {
+        if kind == SH_PY_KIND_CONN || kind == SH_PY_KIND_CURSOR
+            || kind == SH_PY_KIND_RESULT || kind == SH_PY_KIND_FILE {
+            return
+        }
+        sh_py_apply_method(mut st, m, tokens, a, b)
+        return
+    }
+    if kind.starts_with("$$sqlite") {
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    sh_py_apply_method(mut st, m, tokens, a, b)
+}
+
 fn sh_py_apply_method(mut st: PyState, m: str, tokens: Vec<PyTok>, a: u64, b: u64) {
     if in_words(["execute", "executemany", "executescript"], m) {
         sh_py_sql_call(mut st, tokens, a, b)

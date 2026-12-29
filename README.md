@@ -7,8 +7,14 @@ compilation.
 
 ## Status
 
-Version 0.1.0. Package `shell`, Blood 0.0.25, no capabilities (`caps: []`).
+Version 0.1.1. Package `shell`, Blood 0.0.25, no capabilities (`caps: []`).
 The library never executes, evaluates or sources shell text.
+
+## Install
+
+```sh
+blood pkg add --name=shell github:vasilvestre/blood-shell@v0.1.1
+```
 
 ## Quick API
 
