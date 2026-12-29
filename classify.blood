@@ -8,7 +8,7 @@ const WITH_SUBCOMMAND: [str; 26] = [
     "upsun", "go", "blood", "bun", "run", "run_wf",
 ]
 
-const TWO_SUBWORDS: [str; 4] = ["gh", "glab", "docker", "awf"]
+const TWO_SUBWORDS: [str; 3] = ["gh", "glab", "awf"]
 
 const VALUE_FLAGS: [str; 10] = ["-C", "-c", "-f", "-H", "-R", "-n", "-p", "--context", "--project", "--repo"]
 

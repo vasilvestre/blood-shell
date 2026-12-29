@@ -242,6 +242,19 @@ fn verbs_of_clean(clean: str) -> Vec<str> {
                 break
             }
         }
+        if prog == "docker" && sub.len() > 0 && !in_words([
+            "run", "build", "compose", "ps", "images", "exec", "pull", "push", "logs",
+            "inspect", "cp", "rm", "rmi", "stop", "start", "restart", "kill", "network",
+            "volume", "system", "tag", "login", "logout", "version", "info", "create",
+            "pause", "unpause", "wait", "attach", "diff", "events", "history", "port",
+            "rename", "save", "load", "search", "stats", "top", "update", "commit",
+            "export", "import", "secret", "service", "stack", "swarm", "config", "plugin",
+            "context", "manifest", "scan", "container", "image", "builder", "buildx",
+            "trust",
+        ], sub[0]) {
+            out.push(prog)
+            continue
+        }
         let v = prog
         for s in sub { v.push(" "); v.push(s) }
         out.push(v)

@@ -1,0 +1,207 @@
+namespace shell
+
+const CT_CORPUS_LINES: u64 = 59023
+
+const CT_PLACEHOLDERS: [str; 10] = [
+    "path/a",
+    "file.txt",
+    "https://example.test/x",
+    "owner/repo",
+    "arg text",
+    "branch-name",
+    "value",
+    "host",
+    "user",
+    "line",
+]
+
+fn ct_unescape(line: str) -> str {
+    if !line.contains("\\") { return line.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' && i + 1 < line.len() {
+            let n = line.byte(i + 1)
+            if n == 'n' {
+                out.push_byte('\n')
+                i += 2
+            } else if n == 'r' {
+                out.push_byte('\r')
+                i += 2
+            } else if n == 't' {
+                out.push_byte('\t')
+                i += 2
+            } else if n == '\\' {
+                out.push_byte('\\')
+                i += 2
+            } else {
+                out.push_byte('\\')
+                out.push_byte(n)
+                i += 2
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ct_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn ct_placeholder_in(text: str, p: str) -> bool {
+    if p.len() == 0 || p.len() > text.len() { return false }
+    if !text.contains(p) { return false }
+    let n = text.len()
+    let m = p.len()
+    let last = n - m
+    let i: u64 = 0
+    while i <= last {
+        let ok = true
+        let k: u64 = 0
+        while k < m {
+            if text.byte(i + k) != p.byte(k) {
+                ok = false
+                break
+            }
+            k += 1
+        }
+        if ok {
+            let left_ok = i == 0 || !ct_is_word_byte(text.byte(i - 1))
+            let after = i + m
+            let right_ok = after >= n || !ct_is_word_byte(text.byte(after))
+            if left_ok && right_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn ct_same_verbs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "full anonymized corpus invariants" {
+    provide { std.sys.Host } {
+    let raw = std.sys.Fs.read_text("fixtures/full-corpus.txt")?
+    let lines = raw.lines()
+    assert lines.len() == CT_CORPUS_LINES
+    let processed: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let cmd = ct_unescape(lines[i])
+        let a = parse_shell_action(cmd)
+        let a_shape = shell_action_shape(a)
+        assert a_shape.len() > 0
+        assert !a_shape.contains("\n")
+        assert !a_shape.contains("\r")
+        assert a.has_opaque == false || a.effect == .Destroy
+        assert a.ops.len() >= a.segments.len()
+        assert a.ops.len() <= a.segments.len() + 1
+        let si: u64 = 0
+        while si < a.segments.len() {
+            let seg_shape = segment_shape(a.segments[si])
+            assert seg_shape.len() > 0
+            assert !seg_shape.contains("\n")
+            assert !seg_shape.contains("\r")
+            assert a.segments[si].effect.rank() <= a.effect.rank()
+            if a.segments[si].script is .Some(sc) {
+                if sc.opaque {
+                    assert a.segments[si].effect == .Destroy
+                } else {
+                    assert sc.effect.rank() <= a.segments[si].effect.rank()
+                }
+            }
+            let pi: u64 = 0
+            while pi < CT_PLACEHOLDERS.len() {
+                let p = CT_PLACEHOLDERS[pi]
+                if ct_placeholder_in(cmd, p) {
+                    assert !a_shape.contains(p)
+                    assert !seg_shape.contains(p)
+                }
+                pi += 1
+            }
+            si += 1
+        }
+        if i % 10 == 0 {
+            let b = parse_shell_action(cmd)
+            let b_shape = shell_action_shape(b)
+            assert a_shape == b_shape
+            assert a.segments.len() == b.segments.len()
+            assert a.ops.len() == b.ops.len()
+            let p = shell_profile(cmd)
+            assert p.effect == a.effect
+            assert p.is_test == a.is_test
+            assert p.is_push == a.is_push
+            assert p.is_merge == a.is_merge
+            assert p.is_pr_checks == a.is_pr_checks
+            assert ct_same_verbs(p.verbs, verbs(cmd))
+        }
+        processed += 1
+        i += 1
+    }
+    assert processed == CT_CORPUS_LINES
+    }
+}
+
+test "synthetic edge cases for absent shapes" {
+    let pipe = parse_shell_action("ls 2>&1 | head")
+    assert pipe.segments.len() == 2
+    assert pipe.ops[1] == .Pipe
+    assert pipe.segments[0].fd_dup
+    assert shell_action_shape(pipe).len() > 0
+    assert segment_shape(pipe.segments[0]).len() > 0
+
+    let quoted = parse_shell_action("cat <<'EOF'\nhello\nEOF")
+    let unquoted = parse_shell_action("cat <<EOF\nhello\nEOF")
+    assert quoted.segments[0].heredoc_quoted
+    assert !unquoted.segments[0].heredoc_quoted
+    assert !shell_action_shape(quoted).contains("hello")
+    assert !shell_action_shape(unquoted).contains("hello")
+    assert segment_shape(quoted.segments[0]).len() > 0
+    assert segment_shape(unquoted.segments[0]).len() > 0
+
+    let tabs = parse_shell_action("python3 - <<-'PY'\n\tprint(1)\n\tPY")
+    assert tabs.segments[0].script.is_some()
+    if tabs.segments[0].script is .Some(sc) {
+        assert sc.source == "print(1)\n"
+        assert sc.effect == .Read
+        assert !sc.opaque
+    }
+
+    let both = parse_shell_action("cmd &> out")
+    assert both.segments[0].redir_order == "o"
+    assert both.segments[0].redir_to_file
+    assert shell_action_shape(both).len() > 0
+    assert segment_shape(both.segments[0]).len() > 0
+
+    let wrapped = parse_shell_action("stdbuf -oL cmd")
+    assert shell_action_shape(wrapped).len() > 0
+    assert segment_shape(wrapped.segments[0]).len() > 0
+
+    let long = ""
+    let li: u64 = 0
+    while li < 70000 { long.push("a"); li += 1 }
+    let big = parse_shell_action(long)
+    assert big.has_opaque
+    assert big.effect == .Destroy
+    assert !shell_action_shape(big).contains("\n")
+    assert !segment_shape(big.segments[0]).contains("\n")
+
+    let empty = parse_shell_action("")
+    assert empty.segments.len() == 0
+    assert empty.ops.len() == 0
+    assert empty.effect == .Read
+    let es = shell_action_shape(empty)
+    assert es.len() > 0
+    assert !es.contains("\n")
+}

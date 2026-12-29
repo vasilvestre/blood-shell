@@ -102,6 +102,31 @@ source a file, expand variables or touch the filesystem or network.
 - `shape.blood`: value-free action, segment and script shapes
 - `*_tests.blood`: parser, clean-word, profile and script test suites
 
+## Corpus fixture
+
+`fixtures/full-corpus.txt` is the public regression corpus: 59,023 distinct
+anonymized real agent shell commands, one command per line, with `\\`, `\n`,
+`\r` and `\t` escaped. It contains anonymized placeholder values only and no raw
+private content. The producer verified it against the anonymization denylist.
+
+`corpus_tests.blood` reads the fixture with the test-only `Fs` capability
+(`test_caps: [.Fs]` in `package.blood`) and checks every line:
+
+- parsing never fails, shapes are non-empty and single-line, and placeholder
+  literals never leak into action or segment shapes
+- segment effect ranks never exceed the action effect rank
+- opaque actions and opaque scripts classify as `Destroy`
+- non-opaque script effect ranks never exceed their segment effect rank
+- every tenth command is parsed twice for deterministic shape, segment and
+  operator lengths, and `shell_profile` agrees with the parsed action on
+  effect and check signals plus `verbs(cmd)`
+- the processed entry count equals 59,023
+- synthetic edge cases cover duplicate redirects, quoted and unquoted heredocs,
+  `<<-` tab stripping, `&>`, `stdbuf -oL`, the input cap and an empty command
+
+Run the corpus tests with `blood test`, or only the fixture and edge cases with
+`blood test corpus_tests.blood`.
+
 ## License
 
 MIT. See `LICENSE`.
