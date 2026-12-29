@@ -1,0 +1,20 @@
+namespace shell
+
+test "verbs keep command names without arguments" {
+    let vs = verbs("cd /app && git push origin main --force-with-lease")
+    assert vs.len() == 1
+    assert vs[0] == "git push"
+    let vs2 = verbs("FOO=bar rtk gh pr merge 42 --squash")
+    assert vs2.len() == 1 && vs2[0] == "gh pr merge"
+    let vs3 = verbs("diff <(ls a) <(ls b)")
+    assert vs3.len() == 0
+    let vs4 = verbs("echo 'git push' && npm install")
+    assert vs4.len() == 1 && vs4[0] == "npm install"
+}
+
+test "heredoc bodies do not pollute command names" {
+    let cmd = "python3 - <<'PY'\nALTER TABLE x;\nimport os\nPY\ngit status"
+    let vs = verbs(cmd)
+    assert vs.len() == 1
+    assert vs[0] == "git status"
+}

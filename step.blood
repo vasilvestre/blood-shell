@@ -1,0 +1,247 @@
+namespace shell
+
+fn sh_step_escape(mut sc: ShScan) -> bool {
+    if sc.s.byte(sc.i) != '\\' { return false }
+    let n = sc.s.len()
+    if sc.i + 1 < n && sc.s.byte(sc.i + 1) == '\n' {
+        sc.i += 2
+        return true
+    }
+    if sc.i + 1 < n {
+        sc.word.push_byte('\\')
+        sc.word.push_byte(sc.s.byte(sc.i + 1))
+        sc.i += 2
+    } else {
+        sc.word.push_byte('\\')
+        sc.acc.opaque = true
+        sc.i += 1
+    }
+    true
+}
+
+fn sh_step_space(mut sc: ShScan) -> bool {
+    let b = sc.s.byte(sc.i)
+    if b != ' ' && b != '\t' && b != '\r' { return false }
+    sh_flush_word(mut sc)
+    sc.i += 1
+    true
+}
+
+fn sh_step_comment(mut sc: ShScan) -> bool {
+    if sc.s.byte(sc.i) != '#' || sc.word.len() != 0 { return false }
+    if !sh_is_comment_pos(sc.s, sc.i) { return false }
+    let n = sc.s.len()
+    while sc.i < n && sc.s.byte(sc.i) != '\n' { sc.i += 1 }
+    true
+}
+
+fn sh_step_newline(mut sc: ShScan) -> bool {
+    if sc.s.byte(sc.i) != '\n' { return false }
+    sh_flush_word(mut sc)
+    if sc.acc.has_content {
+        sh_finalize(mut sc)
+        sc.pending_op = .Seq
+        sc.explicit_pending = false
+    }
+    sc.i += 1
+    let pos = sc.i
+    sc.i = sh_skip_heredocs(mut sc, mut pos)
+    true
+}
+
+fn sh_step_expansion(mut sc: ShScan) -> bool {
+    let b = sc.s.byte(sc.i)
+    if b == '\'' { sh_scan_single(mut sc); return true }
+    if b == '"' { sh_scan_double(mut sc); return true }
+    if b == '`' { sh_scan_backtick(mut sc, true); return true }
+    if b != '$' { return false }
+    let nb = if sc.i + 1 < sc.s.len() { sc.s.byte(sc.i + 1) } else { 0 }
+    if nb == '\'' {
+        sh_scan_ansi(mut sc)
+    } else if nb == '(' {
+        sh_scan_cmd_sub(mut sc, true)
+    } else if nb == '{' {
+        sh_scan_param(mut sc)
+    } else {
+        sc.word.push_byte('$')
+        sc.acc.has_content = true
+        sc.i += 1
+    }
+    true
+}
+
+fn sh_step_group(mut sc: ShScan, depth: u64) -> bool {
+    let b = sc.s.byte(sc.i)
+    let n = sc.s.len()
+    if (b == '<' || b == '>') && sc.i + 1 < n && sc.s.byte(sc.i + 1) == '(' {
+        sh_scan_proc_sub(mut sc, true)
+        return true
+    }
+    if b == '(' {
+        sh_parse_paren_group(mut sc, depth)
+        return true
+    }
+    if b == ')' {
+        sh_parse_stray_close(mut sc)
+        return true
+    }
+    if b == '{' || b == '}' {
+        return sh_parse_brace(mut sc)
+    }
+    false
+}
+
+fn sh_parse_paren_group(mut sc: ShScan, depth: u64) {
+    let n = sc.s.len()
+    if sc.i + 1 < n && sc.s.byte(sc.i + 1) == '(' {
+        sc.acc.opaque = true
+        sc.acc.has_content = true
+        match sh_match_group(sc.s, sc.i, '(', ')') {
+            .Some(end) => { sc.i = end },
+            .None => { sc.acc.opaque = true; sc.i = n },
+        }
+        return
+    }
+    let had_word = sc.word.len() > 0
+    let mid_command = sc.acc.has_content
+    sh_flush_word(mut sc)
+    match sh_match_group(sc.s, sc.i, '(', ')') {
+        .Some(end) => {
+            if had_word || mid_command {
+                sc.acc.opaque = true
+                sc.acc.has_content = true
+            } else {
+                sh_enter_subshell(mut sc, depth, end)
+            }
+            sc.i = end
+        },
+        .None => {
+            sc.acc.opaque = true
+            sc.acc.has_content = true
+            sc.i = n
+        },
+    }
+}
+
+fn sh_enter_subshell(mut sc: ShScan, depth: u64, end: u64) {
+    let inner = if end > sc.i + 1 { sc.s[sc.i + 1..end - 1] } else { "" }
+    let empty_inner = inner.trim().is_empty()
+    let act = sh_parse_depth(inner, depth + 1)
+    sc.acc.subshell = true
+    sc.acc.has_content = true
+    sc.acc.opaque = act.has_opaque || empty_inner
+    sc.acc.sub_effect = act.effect
+    sc.acc.sub_test = act.is_test
+    sc.acc.sub_push = act.is_push
+    sc.acc.sub_merge = act.is_merge
+    sc.acc.sub_checks = act.is_pr_checks
+    sc.acc.sub_check = act.is_check
+    sc.acc.substitution = act.has_substitution
+    sc.acc.process_sub = act.has_process_sub
+    sc.acc.sub_any_cwd = act.cwd_leading || act.cwd_all || act.cwd_conditional
+        || act.cwd_subshell || act.cwd_dynamic
+    sc.acc.sub_dynamic = act.cwd_dynamic
+    sc.acc.env_count += act.env_mutation_count
+}
+
+fn sh_parse_stray_close(mut sc: ShScan) {
+    sc.acc.opaque = true
+    sc.acc.has_content = true
+    sc.i += 1
+}
+
+fn sh_parse_brace(mut sc: ShScan) -> bool {
+    let b = sc.s.byte(sc.i)
+    if b != '{' && b != '}' { return false }
+    if sc.word.len() != 0 || !sh_is_comment_pos(sc.s, sc.i) { return false }
+    let n = sc.s.len()
+    sh_flush_word(mut sc)
+    sc.acc.opaque = true
+    sc.acc.has_content = true
+    if b == '{' {
+        match sh_match_group(sc.s, sc.i, '{', '}') {
+            .Some(end) => { sc.i = end },
+            .None => { sc.acc.opaque = true; sc.i = n },
+        }
+    } else {
+        sc.i += 1
+    }
+    true
+}
+
+fn sh_step_redir(mut sc: ShScan) -> bool {
+    let b = sc.s.byte(sc.i)
+    let n = sc.s.len()
+    if b == '&' && sc.i + 1 < n && sc.s.byte(sc.i + 1) == '>' {
+        sh_prepare_redir_fd(mut sc)
+        sc.i += 2
+        let append = false
+        if sc.i < n && sc.s.byte(sc.i) == '>' { append = true; sc.i += 1 }
+        let k = sh_scan_target(mut sc)
+        sh_note_out(mut sc, append, k)
+        return true
+    }
+    if b == '>' {
+        sh_parse_out_redir(mut sc)
+        return true
+    }
+    if b == '<' {
+        sh_parse_in_redir(mut sc)
+        return true
+    }
+    false
+}
+
+fn sh_step_connector(mut sc: ShScan) -> bool {
+    let b = sc.s.byte(sc.i)
+    if b == '&' { sh_step_amp(mut sc); return true }
+    if b == '|' { sh_step_pipe(mut sc); return true }
+    if b == ';' { sh_step_semi(mut sc); return true }
+    false
+}
+
+fn sh_step_amp(mut sc: ShScan) {
+    let n = sc.s.len()
+    if sc.i + 1 < n && sc.s.byte(sc.i + 1) == '&' {
+        sc.i += 2
+        sh_apply_connector(mut sc, .And)
+    } else {
+        sc.i += 1
+        sh_apply_connector(mut sc, .Background)
+    }
+}
+
+fn sh_step_pipe(mut sc: ShScan) {
+    let n = sc.s.len()
+    if sc.i + 1 < n && sc.s.byte(sc.i + 1) == '|' {
+        sc.i += 2
+        sh_apply_connector(mut sc, .Or)
+    } else if sc.i + 1 < n && sc.s.byte(sc.i + 1) == '&' {
+        sc.i += 2
+        sh_apply_connector(mut sc, .PipeBoth)
+    } else {
+        sc.i += 1
+        sh_apply_connector(mut sc, .Pipe)
+    }
+}
+
+fn sh_step_semi(mut sc: ShScan) {
+    let n = sc.s.len()
+    if sc.i + 2 < n && sc.s.byte(sc.i + 1) == ';' && sc.s.byte(sc.i + 2) == '&' {
+        sc.forced_opaque = true
+        sc.i += 3
+    } else if sc.i + 1 < n && (sc.s.byte(sc.i + 1) == ';' || sc.s.byte(sc.i + 1) == '&') {
+        sc.forced_opaque = true
+        sc.i += 2
+    } else {
+        sc.i += 1
+    }
+    sh_apply_connector(mut sc, .Seq)
+}
+
+fn sh_step_word(mut sc: ShScan) {
+    let b = sc.s.byte(sc.i)
+    sc.word.push_byte(b)
+    sc.acc.has_content = true
+    sc.i += 1
+}

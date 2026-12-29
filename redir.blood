@@ -1,0 +1,244 @@
+namespace shell
+
+struct ShDelim {
+    text: str,
+    quoted: bool,
+    closed: bool,
+}
+
+fn sh_skip_heredocs(mut sc: ShScan, mut pos: u64) -> u64 {
+    if sc.pending_heredocs.len() == 0 { return pos }
+    let h: u64 = 0
+    while h < sc.pending_heredocs.len() {
+        let delim = sc.pending_heredocs[h].delim.clone()
+        let matched = false
+        while pos <= sc.s.len() && !matched {
+            let end = pos
+            while end < sc.s.len() && sc.s.byte(end) != '\n' { end += 1 }
+            let line = sc.s[pos..end]
+            let next = if end < sc.s.len() { end + 1 } else { end }
+            if line.trim() == delim {
+                matched = true
+                pos = next
+            } else {
+                pos = next
+                if end >= sc.s.len() { break }
+            }
+        }
+        if !matched {
+            sc.forced_opaque = true
+            sc.pending_heredocs.clear()
+            return sc.s.len()
+        }
+        h += 1
+    }
+    sc.pending_heredocs.clear()
+    pos
+}
+
+fn sh_note_out(mut sc: ShScan, append: bool, k: ShTarget) {
+    sc.acc.has_content = true
+    if k == .Empty { sc.acc.opaque = true; return }
+    if append {
+        sc.acc.redir_append += 1
+        sc.acc.redir_order.push("a")
+    } else {
+        sc.acc.redir_out += 1
+        sc.acc.redir_order.push("o")
+    }
+    if k == .File { sc.acc.redir_to_file = true }
+    else if k == .DevNull { sc.acc.redir_to_devnull = true }
+}
+
+fn sh_note_in(mut sc: ShScan, k: ShTarget) {
+    sc.acc.has_content = true
+    if k == .Empty { sc.acc.opaque = true; return }
+    sc.acc.redir_in += 1
+    sc.acc.redir_order.push("i")
+    if k == .DevNull { sc.acc.redir_to_devnull = true }
+}
+
+fn sh_note_dup_out(mut sc: ShScan) {
+    sc.acc.has_content = true
+    sc.acc.redir_out += 1
+    sc.acc.redir_order.push("d")
+    sc.acc.fd_dup = true
+}
+
+fn sh_note_dup_in(mut sc: ShScan) {
+    sc.acc.has_content = true
+    sc.acc.redir_in += 1
+    sc.acc.redir_order.push("d")
+    sc.acc.fd_dup = true
+}
+
+fn sh_prepare_redir_fd(mut sc: ShScan) {
+    if sh_word_is_digits(sc) { sc.word.clear() } else { sh_flush_word(mut sc) }
+}
+
+fn sh_consume_fd_target(mut sc: ShScan) -> bool {
+    let n = sc.s.len()
+    if sc.i >= n { return false }
+    let c = sc.s.byte(sc.i)
+    if !(sh_is_digit(c) || c == '-') { return false }
+    while sc.i < n {
+        let d = sc.s.byte(sc.i)
+        if sh_is_digit(d) { sc.i += 1 }
+        else if d == '-' { sc.i += 1; break }
+        else { break }
+    }
+    true
+}
+
+fn sh_parse_out_redir(mut sc: ShScan) {
+    sh_prepare_redir_fd(mut sc)
+    sc.i += 1
+    let n = sc.s.len()
+    if sc.i < n && sc.s.byte(sc.i) == '>' {
+        sc.i += 1
+        let k = sh_scan_target(mut sc)
+        sh_note_out(mut sc, true, k)
+        return
+    }
+    if sc.i < n && sc.s.byte(sc.i) == '&' {
+        sc.i += 1
+        if sh_consume_fd_target(mut sc) {
+            sh_note_dup_out(mut sc)
+        } else {
+            let k = sh_scan_target(mut sc)
+            sh_note_out(mut sc, false, k)
+        }
+        return
+    }
+    if sc.i < n && sc.s.byte(sc.i) == '|' { sc.i += 1 }
+    let k = sh_scan_target(mut sc)
+    sh_note_out(mut sc, false, k)
+}
+
+fn sh_parse_here_string(mut sc: ShScan) {
+    let k = sh_scan_target(mut sc)
+    sc.acc.has_content = true
+    if k == .Empty {
+        sc.acc.opaque = true
+        return
+    }
+    sc.acc.redir_in += 1
+    sc.acc.redir_order.push("s")
+    if k == .DevNull { sc.acc.redir_to_devnull = true }
+}
+
+fn sh_parse_read_write_redir(mut sc: ShScan) {
+    let k = sh_scan_target(mut sc)
+    sc.acc.has_content = true
+    if k == .Empty {
+        sc.acc.opaque = true
+        return
+    }
+    sc.acc.redir_in += 1
+    sc.acc.redir_out += 1
+    sc.acc.redir_order.push("io")
+    if k == .File { sc.acc.redir_to_file = true }
+    else if k == .DevNull { sc.acc.redir_to_devnull = true }
+}
+
+fn sh_parse_dup_in(mut sc: ShScan) {
+    if sh_consume_fd_target(mut sc) {
+        sh_note_dup_in(mut sc)
+        return
+    }
+    let k = sh_scan_target(mut sc)
+    sc.acc.has_content = true
+    if k == .Empty { sc.acc.opaque = true } else { sh_note_dup_in(mut sc) }
+}
+
+fn sh_read_heredoc_delim(mut sc: ShScan) -> ShDelim {
+    let delim = std.bytes.Bytes.new()
+    let quoted = false
+    let closed = true
+    let n = sc.s.len()
+    while sc.i < n {
+        let c = sc.s.byte(sc.i)
+        if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|'
+            || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' { break }
+        if c == '\'' || c == '"' {
+            quoted = true
+            let q = c
+            sc.i += 1
+            while sc.i < n && sc.s.byte(sc.i) != q {
+                if q == '"' && sc.s.byte(sc.i) == '\\' && sc.i + 1 < n {
+                    sc.i += 1
+                }
+                delim.push_byte(sc.s.byte(sc.i))
+                sc.i += 1
+            }
+            if sc.i < n && sc.s.byte(sc.i) == q { sc.i += 1 }
+            else { closed = false }
+        } else if c == '\\' {
+            quoted = true
+            if sc.i + 1 < n {
+                delim.push_byte(sc.s.byte(sc.i + 1))
+                sc.i += 2
+            } else {
+                closed = false
+                sc.i += 1
+            }
+        } else {
+            delim.push_byte(c)
+            sc.i += 1
+        }
+    }
+    ShDelim {
+        text: std.text.from_utf8_lossy(delim.view_of()),
+        quoted: quoted,
+        closed: closed,
+    }
+}
+
+fn sh_parse_heredoc(mut sc: ShScan) {
+    let n = sc.s.len()
+    if sc.i < n && sc.s.byte(sc.i) == '-' { sc.i += 1 }
+    while sc.i < n && (sc.s.byte(sc.i) == ' ' || sc.s.byte(sc.i) == '\t') {
+        sc.i += 1
+    }
+    let r = sh_read_heredoc_delim(mut sc)
+    sc.acc.has_content = true
+    if !r.closed || r.text.len() == 0 {
+        sc.acc.opaque = true
+        if !r.closed { sc.i = n }
+        return
+    }
+    sc.acc.heredoc_count += 1
+    if r.quoted { sc.acc.heredoc_quoted = true }
+    sc.acc.redir_order.push("h")
+    sc.heredoc_total += 1
+    if sc.heredoc_total > SH_MAX_HEREDOCS { sc.overflow = true }
+    sc.pending_heredocs.push(ShHeredoc { delim: r.text })
+}
+
+fn sh_parse_in_redir(mut sc: ShScan) {
+    sh_prepare_redir_fd(mut sc)
+    sc.i += 1
+    let n = sc.s.len()
+    if sc.i < n && sc.s.byte(sc.i) == '<' {
+        sc.i += 1
+        if sc.i < n && sc.s.byte(sc.i) == '<' {
+            sc.i += 1
+            sh_parse_here_string(mut sc)
+        } else {
+            sh_parse_heredoc(mut sc)
+        }
+        return
+    }
+    if sc.i < n && sc.s.byte(sc.i) == '>' {
+        sc.i += 1
+        sh_parse_read_write_redir(mut sc)
+        return
+    }
+    if sc.i < n && sc.s.byte(sc.i) == '&' {
+        sc.i += 1
+        sh_parse_dup_in(mut sc)
+        return
+    }
+    let k = sh_scan_target(mut sc)
+    sh_note_in(mut sc, k)
+}

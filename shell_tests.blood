@@ -1,0 +1,466 @@
+namespace shell
+
+test "simple command yields one segment" {
+    let a = parse_shell_action("git status")
+    assert a.segments.len() == 1
+    assert a.ops.len() == 1 && a.ops[0] == .Start
+    assert a.effect == .Read
+    assert a.segments[0].verb == "git status"
+    assert a.segments[0].effect == .Read
+    assert !a.has_opaque
+    assert !a.has_swallow
+    assert a.verbs.len() == 1 && a.verbs[0] == "git status"
+}
+
+test "empty and comment-only actions are read with no segments" {
+    let a = parse_shell_action("")
+    assert a.segments.len() == 0 && a.ops.len() == 0
+    assert a.effect == .Read
+    assert !a.has_opaque
+    let b = parse_shell_action("   # just a comment\n")
+    assert b.segments.len() == 0
+    assert b.effect == .Read
+    assert !b.has_opaque
+}
+
+test "cd repo && make test records segments operators cwd and effect" {
+    let a = parse_shell_action("cd repo && make test")
+    assert a.segments.len() == 2
+    assert a.ops.len() == 2
+    assert a.ops[0] == .Start
+    assert a.ops[1] == .And
+    assert a.segments[0].verb == "cd"
+    assert a.segments[0].cd_target == "relative"
+    assert a.segments[0].effect == .Read
+    assert a.segments[1].verb == "make test"
+    assert a.segments[1].is_test
+    assert a.segments[1].is_check
+    assert a.effect == .Local
+    assert a.is_test && a.is_check
+    assert a.cwd_leading
+    assert !a.cwd_conditional
+    assert a.verbs.len() == 2 && a.verbs[0] == "cd" && a.verbs[1] == "make test"
+}
+
+test "cd target shapes do not expose paths" {
+    let a = parse_shell_action("cd /home/user/private && make")
+    assert a.segments[0].cd_target == "absolute"
+    assert a.cwd_leading
+    let b = parse_shell_action("cd .. && make")
+    assert b.segments[0].cd_target == "parent"
+    let c = parse_shell_action("cd ~ && make")
+    assert c.segments[0].cd_target == "home"
+    let d = parse_shell_action("cd - && make")
+    assert d.segments[0].cd_target == "dash"
+    let e = parse_shell_action("cd \"$$TARGET\" && make")
+    assert e.segments[0].cd_target == "dynamic"
+    assert e.cwd_dynamic
+    let f = parse_shell_action("cd && make")
+    assert f.segments[0].cd_target == "home"
+}
+
+test "separators map to operators and keep conservative effects" {
+    let a = parse_shell_action("echo a; echo b")
+    assert a.segments.len() == 2
+    assert a.ops[0] == .Start && a.ops[1] == .Seq
+    assert a.effect == .Read
+
+    let b = parse_shell_action("false || echo b")
+    assert b.ops[1] == .Or
+    assert !b.has_swallow
+    assert b.effect == .Read
+
+    let c = parse_shell_action("echo a | grep a")
+    assert c.ops[1] == .Pipe
+    assert c.segments.len() == 2
+    assert c.effect == .Read
+
+    let d = parse_shell_action("they-missing || echo fallback")
+    // unknown program stays conservative
+    assert d.segments[0].effect == .Destroy
+    assert d.effect == .Destroy
+
+    let e = parse_shell_action("echo hi | rm -rf build")
+    assert e.ops[1] == .Pipe
+    assert e.segments[1].effect == .Destroy
+    assert e.effect == .Destroy
+}
+
+test "swallow forms are detected and colon stays read" {
+    let a = parse_shell_action("grep needle file || true")
+    assert a.ops[1] == .Or
+    assert a.has_swallow
+    assert a.segments[1].is_swallow
+    assert a.segments[1].verb == "true"
+    assert a.effect == .Read
+
+    let b = parse_shell_action("rm -rf build || :")
+    assert b.ops[1] == .Or
+    assert b.has_swallow
+    assert b.segments[1].is_swallow
+    assert b.segments[1].verb == ":"
+    assert b.segments[1].effect == .Read
+    assert b.effect == .Destroy
+}
+
+test "background operator and trailing background" {
+    let a = parse_shell_action("sleep 1 & echo hi")
+    assert a.segments.len() == 2
+    assert a.ops[0] == .Start && a.ops[1] == .Background
+    assert a.effect == .Read
+
+    let b = parse_shell_action("sleep 1 &")
+    assert b.segments.len() == 1
+    assert b.ops[0] == .Start && b.ops[1] == .Background
+    assert !b.has_opaque
+
+    let c = parse_shell_action("echo a |& grep a")
+    assert c.ops[1] == .PipeBoth
+}
+
+test "quoted separators stay one segment" {
+    let a = parse_shell_action("echo \"a; b && c | d\"")
+    assert a.segments.len() == 1
+    assert a.ops.len() == 1 && a.ops[0] == .Start
+    assert a.effect == .Read
+    assert !a.has_opaque
+
+    let b = parse_shell_action("echo 'a; b && c | d'")
+    assert b.segments.len() == 1
+    assert b.effect == .Read
+
+    let c = parse_shell_action("echo '$(rm -rf /)'")
+    assert c.segments.len() == 1
+    assert !c.segments[0].substitution
+    assert !c.has_opaque
+    assert c.effect == .Destroy
+}
+
+test "nested substitutions and backticks are opaque and destroy" {
+    let a = parse_shell_action("echo $(pwd)")
+    assert a.segments.len() == 1
+    assert a.segments[0].substitution
+    assert a.segments[0].opaque
+    assert a.has_opaque
+    assert a.has_substitution
+    assert a.effect == .Destroy
+    assert a.ops.len() == 1
+
+    let b = parse_shell_action("echo $(echo $(pwd)) && echo ok")
+    assert b.segments.len() == 2
+    assert b.segments[0].opaque
+    assert b.ops[1] == .And
+    assert b.effect == .Destroy
+
+    let c = parse_shell_action("echo `pwd`")
+    assert c.segments[0].substitution
+    assert c.segments[0].opaque
+    assert c.has_opaque
+    assert c.effect == .Destroy
+
+    let d = parse_shell_action("echo \"$(rm -rf /)\"")
+    assert d.segments[0].substitution
+    assert d.has_opaque
+    assert d.effect == .Destroy
+
+    let e = parse_shell_action("x=$$((1 + 2)) echo $$x")
+    assert e.segments[0].substitution
+    assert e.has_opaque
+    assert e.effect == .Destroy
+}
+
+test "subshell state is modeled and isolated" {
+    let a = parse_shell_action("(cd sub && echo hi) && git status")
+    assert a.segments.len() == 2
+    assert a.ops[0] == .Start && a.ops[1] == .And
+    assert a.segments[0].subshell
+    assert a.segments[0].verb == "subshell"
+    assert a.segments[0].cd_target == "subshell"
+    assert a.segments[0].effect == .Read
+    assert a.segments[1].verb == "git status"
+    assert a.cwd_subshell
+    assert !a.cwd_leading
+    assert a.effect == .Read
+
+    let b = parse_shell_action("(git push origin main)")
+    assert b.segments.len() == 1
+    assert b.segments[0].subshell
+    assert b.segments[0].is_push
+    assert b.segments[0].effect == .Remote
+    assert b.effect == .Remote
+    assert b.is_push
+
+    let c = parse_shell_action("(rm -rf /tmp/x)")
+    assert c.segments[0].subshell
+    assert c.effect == .Destroy
+}
+
+test "cd conditional and cwd kinds" {
+    let a = parse_shell_action("make && cd out && make install")
+    assert a.cwd_conditional
+    assert !a.cwd_leading
+
+    let b = parse_shell_action("make | cd x")
+    assert b.cwd_subshell
+
+    let c = parse_shell_action("cd a; cd b")
+    assert c.cwd_leading
+    assert c.cwd_all
+
+    let d = parse_shell_action("cd a; make")
+    assert d.cwd_leading
+    assert !d.cwd_all
+}
+
+test "redirection shapes counts order and devnull" {
+    let a = parse_shell_action("echo hi > out.txt")
+    assert a.segments[0].redir_out == 1
+    assert a.segments[0].redir_order == "o"
+    assert a.segments[0].redir_to_file
+    assert !a.segments[0].redir_to_devnull
+    assert a.segments[0].effect == .Local
+    assert a.effect == .Local
+
+    let b = parse_shell_action("echo hi > /dev/null")
+    assert b.segments[0].redir_out == 1
+    assert b.segments[0].redir_to_devnull
+    assert !b.segments[0].redir_to_file
+    assert b.segments[0].effect == .Read
+    assert b.effect == .Read
+
+    let c = parse_shell_action("echo hi 2>&1")
+    assert c.segments[0].fd_dup
+    assert c.segments[0].redir_order == "d"
+    assert !c.segments[0].redir_to_file
+    assert c.segments[0].effect == .Read
+
+    let d = parse_shell_action("echo hi 2>&1 > out.txt")
+    assert d.segments[0].redir_order == "do"
+    assert d.segments[0].redir_to_file
+    assert d.segments[0].fd_dup
+    assert d.segments[0].effect == .Local
+
+    let e = parse_shell_action("cat < input.txt > out.txt")
+    assert e.segments[0].redir_in == 1
+    assert e.segments[0].redir_out == 1
+    assert e.segments[0].redir_order == "io"
+    assert e.segments[0].redir_to_file
+    assert e.effect == .Local
+
+    let f = parse_shell_action("echo hi >> log.txt")
+    assert f.segments[0].redir_append == 1
+    assert f.segments[0].redir_order == "a"
+    assert f.segments[0].effect == .Local
+
+    let g = parse_shell_action("cat < input.txt")
+    assert g.segments[0].redir_in == 1
+    assert !g.segments[0].redir_to_file
+    assert g.effect == .Read
+
+    let h = parse_shell_action("echo hi &> all.log")
+    assert h.segments[0].redir_order == "o"
+    assert h.segments[0].redir_to_file
+    assert h.effect == .Local
+}
+
+test "env assignments count prefixes and standalone mutations" {
+    let a = parse_shell_action("FOO=bar BAR=baz git status")
+    assert a.segments.len() == 1
+    assert a.segments[0].env_count == 2
+    assert a.env_mutation_count == 2
+    assert a.segments[0].verb == "git status"
+    assert a.effect == .Read
+
+    let b = parse_shell_action("FOO=bar")
+    assert b.segments[0].env_count == 1
+    assert b.env_mutation_count == 1
+    assert b.effect == .Read
+
+    let c = parse_shell_action("A=1 B=2 make test")
+    assert c.env_mutation_count == 2
+    assert c.is_test
+    assert c.effect == .Local
+
+    let d = parse_shell_action("export FOO=bar")
+    assert d.env_mutation_count == 1
+    assert d.effect == .Read
+
+    let e = parse_shell_action("FOO=1 sudo timeout 5 git push origin main")
+    assert e.env_mutation_count == 1
+    assert e.is_push
+    assert e.effect == .Remote
+    assert e.segments[0].verb == "git push"
+}
+
+test "heredoc bodies are skipped and never interpreted" {
+    let cmd = "cat <<'EOF'\nrm -rf /tmp/x; git push\nEOF\necho done"
+    let a = parse_shell_action(cmd)
+    assert a.segments.len() == 2
+    assert a.ops[0] == .Start && a.ops[1] == .Seq
+    assert a.segments[0].heredoc_count == 1
+    assert a.segments[0].heredoc_quoted
+    assert a.segments[0].redir_order == "h"
+    assert !a.has_opaque
+    assert a.effect == .Read
+    assert !a.is_push
+
+    let b = parse_shell_action("cat <<EOF\nfoo; bar && baz\nEOF")
+    assert b.segments.len() == 1
+    assert b.segments[0].heredoc_count == 1
+    assert !b.segments[0].heredoc_quoted
+    assert !b.has_opaque
+    assert b.effect == .Read
+
+    let c = parse_shell_action("echo $(cat <<'PY'\nsecret\nPY\n)")
+    assert c.has_opaque
+    assert c.effect == .Destroy
+}
+
+test "malformed and incomplete input is opaque and destroy" {
+    let a = parse_shell_action("echo \"unterminated")
+    assert a.has_opaque
+    assert a.segments[0].opaque
+    assert a.effect == .Destroy
+
+    let b = parse_shell_action("echo $(pwd")
+    assert b.has_opaque
+    assert b.effect == .Destroy
+
+    let c = parse_shell_action("(echo hi")
+    assert c.has_opaque
+    assert c.effect == .Destroy
+
+    let d = parse_shell_action("echo hi )")
+    assert d.has_opaque
+    assert d.effect == .Destroy
+
+    let e = parse_shell_action("cmd &&")
+    assert e.has_opaque
+    assert e.effect == .Destroy
+
+    let f = parse_shell_action("&& cmd")
+    assert f.has_opaque
+    assert f.effect == .Destroy
+
+    let g = parse_shell_action("echo ok && || echo bad")
+    assert g.has_opaque
+    assert g.effect == .Destroy
+
+    let h = parse_shell_action("cat <<EOF\nbody without end")
+    assert h.has_opaque
+    assert h.effect == .Destroy
+
+    let i = parse_shell_action("function foo() { echo hi; }")
+    assert i.has_opaque
+    assert i.effect == .Destroy
+}
+
+test "line continuation comments and wrappers parse cleanly" {
+    let a = parse_shell_action("git status \\\n&& make test")
+    assert a.segments.len() == 2
+    assert a.ops[0] == .Start && a.ops[1] == .And
+    assert a.segments[0].verb == "git status"
+    assert a.segments[1].is_test
+    assert !a.has_opaque
+
+    let b = parse_shell_action("echo a # comment ; rm -rf / && git push")
+    assert b.segments.len() == 1
+    assert b.effect == .Read
+    assert !b.has_opaque
+    assert !b.is_push
+}
+
+test "shapes contain structure not raw values" {
+    let cmd = "API_KEY=supersecret cd /home/user/private && echo https://example.com/secret-token /home/user/.ssh/id_rsa > /tmp/secret-output"
+    let a = parse_shell_action(cmd)
+    let sh = shell_action_shape(a)
+    let seg = segment_shape(a.segments[0])
+    assert sh.contains("e=")
+    assert sh.contains("ops=start,and")
+    assert sh.contains("segs=")
+    assert sh.contains("cd=absolute")
+    assert sh.contains("env=1")
+    assert !sh.contains("supersecret")
+    assert !sh.contains("https://")
+    assert !sh.contains("secret-token")
+    assert !sh.contains("/home/")
+    assert !sh.contains("/tmp/")
+    assert !sh.contains("id_rsa")
+    assert !seg.contains("supersecret")
+    assert !seg.contains("/home/")
+    assert !seg.contains("API_KEY")
+
+    let h = parse_shell_action("cat <<EOF\nVERY_SECRET_BODY\nEOF")
+    let hs = shell_action_shape(h)
+    assert !hs.contains("VERY_SECRET_BODY")
+    assert hs.contains("r=h")
+    assert hs.contains("hd=1")
+
+    let r = parse_shell_action("echo hi 2>&1 > /dev/null")
+    let rs = segment_shape(r.segments[0])
+    assert rs.contains("r=do")
+    assert rs.contains("N")
+    assert rs.contains("D")
+
+    let parsed = parse_shell_action("git push origin main")
+    assert shell_action_shape(parsed) == shell_action_shape(parse_shell_action("git push origin main"))
+}
+
+test "caps bound input segments tokens heredocs and depth" {
+    let long = ""
+    let i: u64 = 0
+    while i < 70000 { long.push("a"); i += 1 }
+    let a = parse_shell_action(long)
+    assert a.has_opaque
+    assert a.effect == .Destroy
+    assert a.segments.len() == 1 && a.segments[0].opaque
+
+    let many = ""
+    i = 0
+    while i < 70 { many.push("echo a; "); i += 1 }
+    let b = parse_shell_action(many)
+    assert b.has_opaque
+    assert b.effect == .Destroy
+
+    let words = "echo"
+    i = 0
+    while i < 1100 { words.push(" a"); i += 1 }
+    let c = parse_shell_action(words)
+    assert c.has_opaque
+    assert c.effect == .Destroy
+
+    let hd = "cat"
+    i = 0
+    while i < 9 { hd.push(" <<E${i}"); i += 1 }
+    let d = parse_shell_action(hd)
+    assert d.has_opaque
+    assert d.effect == .Destroy
+
+    let nested = ""
+    i = 0
+    while i < 20 { nested.push("("); i += 1 }
+    nested.push("echo hi")
+    i = 0
+    while i < 20 { nested.push(")"); i += 1 }
+    let e = parse_shell_action(nested)
+    assert e.has_opaque
+    assert e.effect == .Destroy
+}
+
+test "unknown programs stay destroy and pipeline stages keep effects" {
+    let a = parse_shell_action("weird-tool --now")
+    assert a.segments[0].effect == .Destroy
+    assert a.effect == .Destroy
+    assert !a.has_opaque
+
+    let b = parse_shell_action("git status && git diff")
+    assert b.effect == .Read
+    assert b.segments.len() == 2
+
+    let c = parse_shell_action("git commit -m ok")
+    assert c.effect == .Local
+
+    let d = parse_shell_action("git push --force origin main")
+    assert d.effect == .Destroy
+    assert d.is_push
+}

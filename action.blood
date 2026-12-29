@@ -1,0 +1,148 @@
+namespace shell
+
+fn sh_opaque_segment() -> ShellSegment {
+    ShellSegment {
+        verb: "",
+        effect: .Destroy,
+        is_test: false,
+        is_push: false,
+        is_merge: false,
+        is_pr_checks: false,
+        is_check: false,
+        is_swallow: false,
+        redir_in: 0,
+        redir_out: 0,
+        redir_append: 0,
+        redir_order: "",
+        redir_to_file: false,
+        redir_to_devnull: false,
+        fd_dup: false,
+        heredoc_count: 0,
+        heredoc_quoted: false,
+        env_count: 0,
+        cd_target: "none",
+        subshell: false,
+        substitution: false,
+        process_sub: false,
+        opaque: true,
+    }
+}
+
+fn sh_opaque_action() -> ShellAction {
+    let segs: Vec<ShellSegment> = [sh_opaque_segment()]
+    let ops: Vec<ShellOp> = [.Start]
+    let verbs: Vec<str> = []
+    ShellAction {
+        segments: segs,
+        ops: ops,
+        effect: .Destroy,
+        verbs: verbs,
+        is_test: false,
+        is_push: false,
+        is_merge: false,
+        is_pr_checks: false,
+        is_check: false,
+        has_opaque: true,
+        has_swallow: false,
+        has_substitution: false,
+        has_process_sub: false,
+        cwd_leading: false,
+        cwd_all: false,
+        cwd_conditional: false,
+        cwd_subshell: false,
+        cwd_dynamic: false,
+        env_mutation_count: 0,
+    }
+}
+
+fn sh_build_action(move segs: Vec<ShellSegment>, move ops: Vec<ShellOp>, forced: bool) -> ShellAction {
+    let eff: Effect = .Read
+    let verbs: Vec<str> = []
+    let has_opaque = forced
+    let has_swallow = false
+    let has_substitution = false
+    let has_process_sub = false
+    let is_test = false
+    let is_push = false
+    let is_merge = false
+    let is_pr_checks = false
+    let is_check = false
+    let env_total: u64 = 0
+    let cwd_leading = false
+    let cwd_all = segs.len() > 0
+    let cwd_conditional = false
+    let cwd_subshell = false
+    let cwd_dynamic = false
+    let i: u64 = 0
+    while i < segs.len() {
+        eff = sh_stronger(eff, segs[i].effect)
+        if segs[i].opaque { has_opaque = true }
+        if segs[i].is_test { is_test = true }
+        if segs[i].is_push { is_push = true }
+        if segs[i].is_merge { is_merge = true }
+        if segs[i].is_pr_checks { is_pr_checks = true }
+        if segs[i].is_check { is_check = true }
+        if segs[i].substitution { has_substitution = true }
+        if segs[i].process_sub { has_process_sub = true }
+        env_total += segs[i].env_count
+        if segs[i].verb != "" { verbs.push(segs[i].verb.clone()) }
+        let op: ShellOp = if i < ops.len() { ops[i] } else { .Start }
+        if i > 0 && op == .Or && segs[i].is_swallow { has_swallow = true }
+        if segs[i].cd_target != "none" {
+            if segs[i].subshell || segs[i].cd_target == "subshell" {
+                cwd_subshell = true
+            } else {
+                if op == .Start || op == .Seq {
+                    cwd_leading = true
+                } else if op == .And || op == .Or || op == .Background {
+                    cwd_conditional = true
+                } else if op == .Pipe || op == .PipeBoth {
+                    cwd_subshell = true
+                }
+            }
+            if segs[i].cd_target == "dynamic" { cwd_dynamic = true }
+        } else {
+            cwd_all = false
+        }
+        i += 1
+    }
+    if has_opaque { eff = .Destroy }
+    ShellAction {
+        segments: segs,
+        ops: ops,
+        effect: eff,
+        verbs: verbs,
+        is_test: is_test,
+        is_push: is_push,
+        is_merge: is_merge,
+        is_pr_checks: is_pr_checks,
+        is_check: is_check,
+        has_opaque: has_opaque,
+        has_swallow: has_swallow,
+        has_substitution: has_substitution,
+        has_process_sub: has_process_sub,
+        cwd_leading: cwd_leading,
+        cwd_all: cwd_all,
+        cwd_conditional: cwd_conditional,
+        cwd_subshell: cwd_subshell,
+        cwd_dynamic: cwd_dynamic,
+        env_mutation_count: env_total,
+    }
+}
+
+fn sh_safe_verb(v: str) -> str {
+    if v.contains("/") || v.contains("://") || v.contains("@") || v.contains("=") {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v.byte(i)
+        if sh_is_alnum(b) || b == ' ' || b == '-' || b == '_' || b == '.' || b == ':' {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+

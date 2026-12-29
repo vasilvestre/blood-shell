@@ -1,0 +1,72 @@
+namespace shell
+
+/// Value-free structural shape for mining tokens and discovery keys.
+pub fn segment_shape(s: ShellSegment) -> str {
+    let out = "v="
+    out.push(sh_safe_verb(s.verb))
+    out.push(";e=")
+    out.push(s.effect.name())
+    out.push(";f=")
+    if s.is_test { out.push("t") }
+    if s.is_push { out.push("p") }
+    if s.is_merge { out.push("m") }
+    if s.is_pr_checks { out.push("c") }
+    if s.is_check { out.push("k") }
+    if s.is_swallow { out.push("s") }
+    if s.subshell { out.push("S") }
+    if s.substitution { out.push("X") }
+    if s.process_sub { out.push("P") }
+    if s.opaque { out.push("O") }
+    if s.redir_to_file { out.push("W") }
+    if s.redir_to_devnull { out.push("N") }
+    if s.fd_dup { out.push("D") }
+    if s.heredoc_quoted { out.push("Q") }
+    out.push(";r=")
+    out.push(s.redir_order)
+    out.push(";in=${s.redir_in};out=${s.redir_out};app=${s.redir_append}")
+    out.push(";hd=${s.heredoc_count};env=${s.env_count};cd=${s.cd_target}")
+    out
+}
+
+/// Value-free shape of a whole compound shell action.
+pub fn shell_action_shape(a: ShellAction) -> str {
+    let out = "e="
+    out.push(a.effect.name())
+    out.push(";ops=")
+    let i: u64 = 0
+    while i < a.ops.len() {
+        if i > 0 { out.push(",") }
+        out.push(a.ops[i].name())
+        i += 1
+    }
+    out.push(";f=")
+    if a.is_test { out.push("t") }
+    if a.is_push { out.push("p") }
+    if a.is_merge { out.push("m") }
+    if a.is_pr_checks { out.push("c") }
+    if a.is_check { out.push("k") }
+    if a.has_opaque { out.push("O") }
+    if a.has_swallow { out.push("s") }
+    if a.has_substitution { out.push("X") }
+    if a.has_process_sub { out.push("P") }
+    if a.cwd_leading { out.push("L") }
+    if a.cwd_all { out.push("A") }
+    if a.cwd_conditional { out.push("C") }
+    if a.cwd_subshell { out.push("S") }
+    if a.cwd_dynamic { out.push("D") }
+    out.push(";env=${a.env_mutation_count};verbs=")
+    i = 0
+    while i < a.verbs.len() {
+        if i > 0 { out.push(",") }
+        out.push(sh_safe_verb(a.verbs[i]))
+        i += 1
+    }
+    out.push(";segs=")
+    i = 0
+    while i < a.segments.len() {
+        if i > 0 { out.push("|") }
+        out.push(segment_shape(a.segments[i]))
+        i += 1
+    }
+    out
+}

@@ -1,0 +1,257 @@
+namespace shell
+
+fn sh_scan_cmd_sub(mut sc: ShScan, append: bool) {
+    let start = sc.i
+    sc.acc.substitution = true
+    sc.acc.opaque = true
+    sc.acc.has_content = true
+    match sh_match_group(sc.s, sc.i + 1, '(', ')') {
+        .Some(end) => {
+            if append { sh_push_slice(mut sc, start, end) }
+            sc.i = end
+        },
+        .None => {
+            if append { sh_push_slice(mut sc, start, sc.s.len()) }
+            sc.acc.opaque = true
+            sc.i = sc.s.len()
+        },
+    }
+}
+
+fn sh_scan_backtick(mut sc: ShScan, append: bool) {
+    let start = sc.i
+    sc.acc.substitution = true
+    sc.acc.opaque = true
+    sc.acc.has_content = true
+    sc.i += 1
+    let closed = false
+    while sc.i < sc.s.len() && !closed {
+        let b = sc.s.byte(sc.i)
+        if b == '\\' && sc.i + 1 < sc.s.len() { sc.i += 2 }
+        else if b == '`' { sc.i += 1; closed = true }
+        else { sc.i += 1 }
+    }
+    if !closed { sc.acc.opaque = true }
+    if append { sh_push_slice(mut sc, start, sc.i) }
+}
+
+fn sh_scan_proc_sub(mut sc: ShScan, append: bool) {
+    let start = sc.i
+    sc.acc.process_sub = true
+    sc.acc.opaque = true
+    sc.acc.has_content = true
+    match sh_match_group(sc.s, sc.i + 1, '(', ')') {
+        .Some(end) => {
+            if append { sh_push_slice(mut sc, start, end) }
+            sc.i = end
+        },
+        .None => {
+            if append { sh_push_slice(mut sc, start, sc.s.len()) }
+            sc.acc.opaque = true
+            sc.i = sc.s.len()
+        },
+    }
+}
+
+fn sh_scan_single(mut sc: ShScan) {
+    sc.acc.has_content = true
+    sc.word.push_byte('\'')
+    sc.i += 1
+    let closed = false
+    while sc.i < sc.s.len() && !closed {
+        let b = sc.s.byte(sc.i)
+        sc.word.push_byte(b)
+        sc.i += 1
+        if b == '\'' { closed = true }
+    }
+    if !closed { sc.acc.opaque = true }
+}
+
+fn sh_scan_ansi(mut sc: ShScan) {
+    sc.acc.has_content = true
+    sc.word.push_byte('$')
+    sc.word.push_byte('\'')
+    sc.i += 2
+    let closed = false
+    while sc.i < sc.s.len() && !closed {
+        let b = sc.s.byte(sc.i)
+        if b == '\\' && sc.i + 1 < sc.s.len() {
+            sc.word.push_byte(b)
+            sc.word.push_byte(sc.s.byte(sc.i + 1))
+            sc.i += 2
+        } else {
+            sc.word.push_byte(b)
+            sc.i += 1
+            if b == '\'' { closed = true }
+        }
+    }
+    if !closed { sc.acc.opaque = true }
+}
+
+fn sh_scan_double(mut sc: ShScan) {
+    sc.acc.has_content = true
+    sc.word.push_byte('"')
+    sc.i += 1
+    let closed = false
+    while sc.i < sc.s.len() && !closed {
+        let b = sc.s.byte(sc.i)
+        if b == '\\' && sc.i + 1 < sc.s.len() {
+            if sc.s.byte(sc.i + 1) == '\n' { sc.i += 2 }
+            else {
+                sc.word.push_byte(b)
+                sc.word.push_byte(sc.s.byte(sc.i + 1))
+                sc.i += 2
+            }
+        } else if b == '"' {
+            sc.word.push_byte('"')
+            sc.i += 1
+            closed = true
+        } else if b == '$' && sc.i + 1 < sc.s.len() && sc.s.byte(sc.i + 1) == '(' {
+            sh_scan_cmd_sub(mut sc, true)
+        } else if b == '`' {
+            sh_scan_backtick(mut sc, true)
+        } else {
+            sc.word.push_byte(b)
+            sc.i += 1
+        }
+    }
+    if !closed { sc.acc.opaque = true }
+}
+
+fn sh_scan_param(mut sc: ShScan) {
+    let start = sc.i
+    sc.acc.has_content = true
+    match sh_match_group(sc.s, sc.i + 1, '{', '}') {
+        .Some(end) => {
+            if sc.s[start..end].contains("$(") || sc.s[start..end].contains("`") {
+                sc.acc.substitution = true
+                sc.acc.opaque = true
+            }
+            sh_push_slice(mut sc, start, end)
+            sc.i = end
+        },
+        .None => {
+            sh_push_slice(mut sc, start, sc.s.len())
+            sc.acc.opaque = true
+            sc.i = sc.s.len()
+        },
+    }
+}
+
+fn sh_scan_target(mut sc: ShScan) -> ShTarget {
+    while sc.i < sc.s.len() {
+        let b = sc.s.byte(sc.i)
+        if b == ' ' || b == '\t' { sc.i += 1 } else { break }
+    }
+    let out = std.bytes.Bytes.new()
+    let any = false
+    while sc.i < sc.s.len() {
+        let b = sc.s.byte(sc.i)
+        if sh_is_space(b) { break }
+        if b == ';' || b == '|' || b == '&' || b == '(' || b == ')' { break }
+        if b == '<' || b == '>' {
+            if sc.i + 1 < sc.s.len() && sc.s.byte(sc.i + 1) == '(' {
+                sh_scan_proc_sub(mut sc, false)
+                out.push_byte('X')
+                any = true
+                continue
+            }
+            break
+        }
+        if b == '\\' && sc.i + 1 < sc.s.len() {
+            out.push_byte(sc.s.byte(sc.i + 1))
+            sc.i += 2
+            any = true
+        } else if b == '\'' {
+            sc.i += 1
+            while sc.i < sc.s.len() && sc.s.byte(sc.i) != '\'' {
+                out.push_byte(sc.s.byte(sc.i))
+                sc.i += 1
+            }
+            if sc.i < sc.s.len() { sc.i += 1 }
+            any = true
+        } else if b == '"' {
+            sc.i += 1
+            while sc.i < sc.s.len() && sc.s.byte(sc.i) != '"' {
+                let c = sc.s.byte(sc.i)
+                if c == '\\' && sc.i + 1 < sc.s.len() {
+                    out.push_byte(sc.s.byte(sc.i + 1))
+                    sc.i += 2
+                } else if c == '$' && sc.i + 1 < sc.s.len() && sc.s.byte(sc.i + 1) == '(' {
+                    sh_scan_cmd_sub(mut sc, false)
+                    out.push_byte('X')
+                } else if c == '`' {
+                    sh_scan_backtick(mut sc, false)
+                    out.push_byte('X')
+                } else {
+                    out.push_byte(c)
+                    sc.i += 1
+                }
+            }
+            if sc.i < sc.s.len() { sc.i += 1 }
+            any = true
+        } else if b == '`' {
+            sh_scan_backtick(mut sc, false)
+            out.push_byte('X')
+            any = true
+        } else if b == '$' && sc.i + 1 < sc.s.len() && sc.s.byte(sc.i + 1) == '(' {
+            sh_scan_cmd_sub(mut sc, false)
+            out.push_byte('X')
+            any = true
+        } else {
+            out.push_byte(b)
+            sc.i += 1
+            any = true
+        }
+    }
+    if !any { return .Empty }
+    let t = std.text.from_utf8_lossy(out.view_of())
+    if t == "/dev/null" { return .DevNull }
+    if t.starts_with("/dev/fd/") || t.starts_with("/dev/std") { return .Special }
+    .File
+}
+
+fn sh_word_is_digits(sc: ShScan) -> bool {
+    if sc.word.len() == 0 { return false }
+    let i: u64 = 0
+    while i < sc.word.len() {
+        if !sh_is_digit(sc.word.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn sh_flush_word(mut sc: ShScan) {
+    if sc.word.len() == 0 { return }
+    let raw = sh_word_text(sc)
+    sc.word.clear()
+    sc.token_count += 1
+    if sc.token_count > SH_MAX_TOKENS { sc.overflow = true; return }
+    sc.acc.has_content = true
+    let bare = sh_bare_word(raw)
+    if sc.acc.cd_pending {
+        sc.acc.cd_target = sh_cd_shape(raw)
+        sc.acc.cd_pending = false
+    } else if sc.acc.at_prefix && sh_is_env_assignment(raw) {
+        sc.acc.env_count += 1
+    } else if sc.acc.at_prefix && sh_in_wrappers(bare) {
+        // wrapper prefixes keep scanning
+    } else if sc.acc.at_prefix && sh_is_duration(bare) {
+        // timeout-style durations keep scanning
+    } else if !sc.acc.seen_program {
+        sc.acc.at_prefix = false
+        sc.acc.seen_program = true
+        if bare == "cd" {
+            sc.acc.cd_pending = true
+            sc.acc.cd_target = "home"
+        } else if bare == "true" || bare == ":" {
+            sc.acc.swallow_verb = bare.clone()
+            if bare == ":" { sc.acc.colon_cmd = true }
+        } else if bare == "export" || bare == "unset" || bare == "local"
+            || bare == "declare" || bare == "readonly" {
+            sc.acc.env_count += 1
+        }
+    }
+    sh_push_str(mut sc.acc.cmd, raw)
+    sc.acc.cmd.push_byte(' ')
+}

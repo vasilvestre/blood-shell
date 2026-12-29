@@ -1,0 +1,77 @@
+namespace shell
+
+test "effects mark read, local, remote and unknown" {
+    assert shell_effect("git status && git diff") == .Read
+    assert shell_effect("git commit -m ok") == .Local
+    assert shell_effect("git push origin main") == .Remote
+    assert shell_effect("git push --force origin main") == .Destroy
+    assert shell_effect("npm test") == .Read
+    assert shell_effect("rm -rf build") == .Destroy
+    assert shell_effect("sh -c 'git status'") == .Destroy
+    assert shell_effect("weird-tool --now") == .Destroy
+    assert shell_effect("gh pr checks 12") == .Read
+    assert shell_effect("gh pr merge 12 --squash") == .Remote
+}
+
+test "signals for verified success" {
+    assert is_test_command("npm test")
+    assert is_test_command("npm run test -- --watch=false")
+    assert is_test_command("cd web && bun run test:unit")
+    assert is_test_command("python -m pytest -q")
+    assert !is_test_command("echo test")
+    assert is_push_command("git push origin HEAD")
+    assert is_merge_command("gh pr merge 12 --squash")
+    assert is_pr_checks_command("gh pr checks 12")
+    assert !is_merge_command("gh pr view 12")
+}
+
+test "effect signature collapses repeats" {
+    let a: Vec<Effect> = [.Read, .Read, .Local, .Local, .Remote]
+    assert effect_signature(a) == "read,local,remote"
+}
+
+priv fn same_verbs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "shell profile matches the individual helpers" {
+    let cmds: Vec<str> = [
+        "npm test",
+        "npm run test -- --watch=false",
+        "cd web && bun run test:unit",
+        "python -m pytest -q",
+        "echo test",
+        "git push origin HEAD",
+        "gh pr merge 12 --squash",
+        "gh pr checks 12",
+        "gh pr view 12",
+        "git status && git diff",
+        "git commit -m ok",
+        "git push --force origin main",
+        "rm -rf build",
+        "sh -c 'git status'",
+        "weird-tool --now",
+        "diff <(ls a) <(ls b)",
+        "echo 'git push' && npm install",
+        "python3 - <<'PY'\nALTER TABLE x;\nimport os\nPY\ngit status",
+        "pytest --test",
+        "cargo test --test foo",
+        "npm test; echo $(pwd)",
+        "gh pr merge 12; python3 - <<'PY'\nnpm test\nPY",
+    ]
+    for cmd in cmds {
+        let p = shell_profile(cmd)
+        assert p.effect == shell_effect(cmd)
+        assert same_verbs(p.verbs, verbs(cmd))
+        assert p.is_test == is_test_command(cmd)
+        assert p.is_push == is_push_command(cmd)
+        assert p.is_merge == is_merge_command(cmd)
+        assert p.is_pr_checks == is_pr_checks_command(cmd)
+    }
+}

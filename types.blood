@@ -1,0 +1,211 @@
+namespace shell
+
+/// What an action can do to the outside world, from weakest to strongest.
+@derive(Copy, Eq)
+pub enum Effect {
+    Read,
+    Local,
+    Remote,
+    Destroy,
+}
+
+pub fn Effect.rank(e: Effect) -> u8 {
+    match e {
+        .Read => 0,
+        .Local => 1,
+        .Remote => 2,
+        .Destroy => 3,
+    }
+}
+
+pub fn Effect.name(e: Effect) -> str {
+    match e {
+        .Read => "read",
+        .Local => "local",
+        .Remote => "remote",
+        .Destroy => "destroy",
+    }
+}
+
+/// Connector or pipeline operator between shell segments. `Start` introduces
+/// the first segment of an action.
+@derive(Copy, Eq)
+pub enum ShellOp {
+    Start,
+    Seq,
+    And,
+    Or,
+    Pipe,
+    PipeBoth,
+    Background,
+}
+
+pub fn ShellOp.name(op: ShellOp) -> str {
+    match op {
+        .Start => "start",
+        .Seq => "seq",
+        .And => "and",
+        .Or => "or",
+        .Pipe => "pipe",
+        .PipeBoth => "pipe_both",
+        .Background => "bg",
+    }
+}
+
+/// One shell command segment, reduced to value-free structural facts.
+pub struct ShellSegment {
+    pub verb: str,
+    pub effect: Effect,
+    pub is_test: bool,
+    pub is_push: bool,
+    pub is_merge: bool,
+    pub is_pr_checks: bool,
+    pub is_check: bool,
+    pub is_swallow: bool,
+    pub redir_in: u64,
+    pub redir_out: u64,
+    pub redir_append: u64,
+    pub redir_order: str,
+    pub redir_to_file: bool,
+    pub redir_to_devnull: bool,
+    pub fd_dup: bool,
+    pub heredoc_count: u64,
+    pub heredoc_quoted: bool,
+    pub env_count: u64,
+    pub cd_target: str,
+    pub subshell: bool,
+    pub substitution: bool,
+    pub process_sub: bool,
+    pub opaque: bool,
+}
+
+/// Whole compound shell command: ordered segments and connectors, plus
+/// conservative aggregate signals. The overall effect is never weaker than
+/// what the flat shell splitter would have produced.
+pub struct ShellAction {
+    pub segments: Vec<ShellSegment>,
+    pub ops: Vec<ShellOp>,
+    pub effect: Effect,
+    pub verbs: Vec<str>,
+    pub is_test: bool,
+    pub is_push: bool,
+    pub is_merge: bool,
+    pub is_pr_checks: bool,
+    pub is_check: bool,
+    pub has_opaque: bool,
+    pub has_swallow: bool,
+    pub has_substitution: bool,
+    pub has_process_sub: bool,
+    pub cwd_leading: bool,
+    pub cwd_all: bool,
+    pub cwd_conditional: bool,
+    pub cwd_subshell: bool,
+    pub cwd_dynamic: bool,
+    pub env_mutation_count: u64,
+}
+
+const SH_MAX_INPUT: u64 = 65536
+const SH_MAX_DEPTH: u64 = 16
+const SH_MAX_SEGMENTS: u64 = 64
+const SH_MAX_TOKENS: u64 = 1024
+const SH_MAX_HEREDOCS: u64 = 8
+
+@derive(Copy, Eq)
+enum ShTarget {
+    Empty,
+    File,
+    DevNull,
+    Special,
+}
+
+struct ShHeredoc {
+    delim: str,
+}
+
+struct ShAcc {
+    cmd: std.bytes.Bytes,
+    env_count: u64,
+    cd_target: str,
+    cd_pending: bool,
+    swallow_verb: str,
+    seen_program: bool,
+    at_prefix: bool,
+    redir_in: u64,
+    redir_out: u64,
+    redir_append: u64,
+    redir_order: str,
+    redir_to_file: bool,
+    redir_to_devnull: bool,
+    fd_dup: bool,
+    heredoc_count: u64,
+    heredoc_quoted: bool,
+    subshell: bool,
+    substitution: bool,
+    process_sub: bool,
+    opaque: bool,
+    colon_cmd: bool,
+    has_content: bool,
+    sub_effect: Effect,
+    sub_test: bool,
+    sub_push: bool,
+    sub_merge: bool,
+    sub_checks: bool,
+    sub_check: bool,
+    sub_any_cwd: bool,
+    sub_dynamic: bool,
+}
+
+struct ShScan {
+    s: str,
+    i: u64,
+    word: std.bytes.Bytes,
+    acc: ShAcc,
+    segs: Vec<ShellSegment>,
+    ops: Vec<ShellOp>,
+    pending_op: ShellOp,
+    explicit_pending: bool,
+    pending_heredocs: Vec<ShHeredoc>,
+    heredoc_total: u64,
+    token_count: u64,
+    overflow: bool,
+    forced_opaque: bool,
+}
+
+fn sh_stronger(a: Effect, b: Effect) -> Effect {
+    if b.rank() > a.rank() { b } else { a }
+}
+
+fn sh_empty_acc() -> ShAcc {
+    ShAcc {
+        cmd: std.bytes.Bytes.new(),
+        env_count: 0,
+        cd_target: "none",
+        cd_pending: false,
+        swallow_verb: "",
+        seen_program: false,
+        at_prefix: true,
+        redir_in: 0,
+        redir_out: 0,
+        redir_append: 0,
+        redir_order: "",
+        redir_to_file: false,
+        redir_to_devnull: false,
+        fd_dup: false,
+        heredoc_count: 0,
+        heredoc_quoted: false,
+        subshell: false,
+        substitution: false,
+        process_sub: false,
+        opaque: false,
+        colon_cmd: false,
+        has_content: false,
+        sub_effect: .Read,
+        sub_test: false,
+        sub_push: false,
+        sub_merge: false,
+        sub_checks: false,
+        sub_check: false,
+        sub_any_cwd: false,
+        sub_dynamic: false,
+    }
+}

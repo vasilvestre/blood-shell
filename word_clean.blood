@@ -1,0 +1,261 @@
+namespace shell
+
+fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(lower_byte(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn in_words(words: [str], s: str) -> bool {
+    for w in words { if w == s { return true } }
+    false
+}
+
+fn basename(w: str) -> str {
+    if w.contains("/") {
+        let pos = w.rfind("/") ?? 0
+        w[pos + 1..].clone()
+    } else {
+        w.clone()
+    }
+}
+
+fn sub_copy(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = a
+    while i < b && i < s.len() {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_program_name(p: str) -> bool {
+    if p.len() == 0 || !(p.byte(0) >= 'a' && p.byte(0) <= 'z') { return false }
+    for i in 1..p.len() {
+        let b = p.byte(i)
+        if !(is_alnum(b) || b == '_' || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+fn is_word_token(w: str) -> bool {
+    if w.len() == 0 || !(w.byte(0) >= 'a' && w.byte(0) <= 'z') { return false }
+    for i in 1..w.len() {
+        let b = w.byte(i)
+        if !((b >= 'a' && b <= 'z') || b == ':' || b == '-') { return false }
+    }
+    true
+}
+
+fn is_env_assignment(w: str) -> bool {
+    if w.len() < 2 || !w.contains("=") { return false }
+    let eq = w.find("=") ?? 0
+    if eq == 0 { return false }
+    let first = w.byte(0)
+    if !(is_alpha(first) || first == '_') { return false }
+    for i in 1..eq {
+        let b = w.byte(i)
+        if !(is_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+fn is_duration(w: str) -> bool {
+    if w.len() == 0 || !is_digit(w.byte(0)) { return false }
+    let ok = true
+    let i: u64 = 0
+    while i < w.len() && is_digit(w.byte(i)) { i += 1 }
+    if i < w.len() {
+        let b = w.byte(i)
+        if !(b == 's' || b == 'm' || b == 'h') { ok = false }
+        if ok && i + 1 != w.len() { ok = false }
+    }
+    ok
+}
+
+/// Replaces quoted text with Q so that its words never look like a command.
+pub fn scrub_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            let j = i + 1
+            let closed = false
+            while j < s.len() && !closed {
+                let c = s.byte(j)
+                if q == '"' && c == '\\' && j + 1 < s.len() {
+                    j += 2
+                } else if c == q {
+                    closed = true
+                    j += 1
+                } else {
+                    j += 1
+                }
+            }
+            out.push_byte('Q')
+            i = j
+        } else if b == '\\' && i + 1 < s.len() && s.byte(i + 1) == '\n' {
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn split_segments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let cut = b == '&' || b == '|' || b == ';' || b == '\n' || b == '`'
+            || (b == '$' && i + 1 < s.len() && s.byte(i + 1) == '(')
+        if cut {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            if (b == '&' || b == '|') && i + 1 < s.len() && s.byte(i + 1) == b {
+                i += 2
+            } else if b == '$' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+
+pub fn split_words(seg: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if is_space(b) {
+            if cur.len() > 0 {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of())) }
+    out
+}
+
+fn skip_prefixes(words: Vec<str>) -> u64 {
+    let idx: u64 = 0
+    while idx < words.len() && (is_env_assignment(words[idx]) || in_words(PREFIX, words[idx]) || is_duration(words[idx])) {
+        idx += 1
+    }
+    idx
+}
+
+/// The delimiter of a << heredoc on this line, if any.
+fn heredoc_delim(line: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < line.len() {
+        let b = line.byte(i)
+        if b == '<' && line.byte(i + 1) == '<' && !(i + 2 < line.len() && line.byte(i + 2) == '<') {
+            let j = i + 2
+            if j < line.len() && line.byte(j) == '-' { j += 1 }
+            while j < line.len() && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1 }
+            if j < line.len() && (line.byte(j) == '\'' || line.byte(j) == '"') { j += 1 }
+            let start = j
+            if j < line.len() && (is_alpha(line.byte(j)) || line.byte(j) == '_') {
+                while j < line.len() {
+                    let c = line.byte(j)
+                    if is_alnum(c) || c == '_' { j += 1 } else { break }
+                }
+                return .Some(sub_copy(line, start, j))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Drops heredoc bodies so their text never looks like a command.
+fn strip_heredocs(s: str) -> str {
+    let out = ""
+    let skip: Option<str> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let end = i
+        while end < s.len() && s.byte(end) != '\n' { end += 1 }
+        let next = if end < s.len() { end + 1 } else { end }
+        let line = s[i..end]
+        if skip is .Some(d) {
+            if line.trim() == d { skip = .None }
+        } else {
+            out.push(s[i..next])
+            let found = heredoc_delim(line)
+            if found is .Some(d) { skip = .Some(d.clone()) }
+        }
+        i = next
+    }
+    out
+}
+
+fn verbs_of_clean(clean: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in split_segments(clean) {
+        let words = split_words(seg)
+        let start = skip_prefixes(words)
+        if start >= words.len() { continue }
+        let prog = basename(words[start])
+        if prog.is_empty() || in_words(NOISE, prog) || !is_program_name(prog) || prog == "Q" { continue }
+        if !in_words(WITH_SUBCOMMAND, prog) {
+            out.push(prog)
+            continue
+        }
+        let wanted: u64 = if in_words(TWO_SUBWORDS, prog) { 2 } else { 1 }
+        let sub: Vec<str> = []
+        let i = start + 1
+        while i < words.len() && sub.len() < wanted {
+            let w = words[i]
+            if in_words(VALUE_FLAGS, w) {
+                i += 2
+            } else if w.starts_with("-") {
+                i += 1
+            } else if is_word_token(w) {
+                sub.push(w.clone())
+                i += 1
+            } else {
+                break
+            }
+        }
+        let v = prog
+        for s in sub { v.push(" "); v.push(s) }
+        out.push(v)
+    }
+    out
+}
+
+/// Names of what a command runs, without arguments: `git push`, `gh pr merge`, `sync.sh`.
+pub fn verbs(command: str) -> Vec<str> {
+    verbs_of_clean(scrub_quotes(strip_heredocs(command)))
+}
+
+/// First command name of a shell command, arguments removed.
+pub fn first_verb(command: str) -> str {
+    for v in verbs(command) { return v.clone() }
+    ""
+}

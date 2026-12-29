@@ -1,28 +1,89 @@
 # blood-shell
 
 A small, deterministic, non-executing shell command parser for Blood.
-It turns compound shell commands into ordered segments, operators and a conservative effect model for static trace analysis, discovery and recipe compilation.
+It turns compound shell commands into ordered segments, operators and a
+conservative effect model for static trace analysis, discovery and recipe
+compilation.
 
 ## Status
 
-Version 0.1.0, parser and test corpus in progress. The library never executes, evaluates or sources shell text.
+Version 0.1.0. Package `shell`, Blood 0.0.25, no capabilities (`caps: []`).
+The library never executes, evaluates or sources shell text.
 
-## Metadata
+## Quick API
 
-- Package: `shell` (Blood 0.0.25)
-- Language: Blood
-- License: MIT
+```blood
+let action = parse_shell_action("cd repo && make test")
+assert action.segments.len() == 2
+assert action.ops[1] == .And
+assert action.segments[0].cd_target == "relative"
+assert action.is_test
 
-## Install
+let shape = shell_action_shape(action)
+let seg_shape = segment_shape(action.segments[0])
 
-Add the GitHub package as a Blood dependency once published:
+let profile = shell_profile("git push origin main")
+assert profile.effect == .Remote
+assert profile.is_push
 
-```sh
-blood pkg add --name=shell --path=shell https://github.com/vasilvestre/blood-shell
+let names = verbs("git status && npm install")
+assert first_verb("git push origin main") == "git push"
+assert shell_effect("rm -rf build") == .Destroy
 ```
 
-## Design
+Public entry points: `parse_shell_action`, `shell_action_shape`,
+`segment_shape`, `shell_profile`, `shell_effect`, `ShellProfile`, `Effect`
+and `Effect.name`, `ShellOp.name`, `is_test_command`, `is_push_command`,
+`is_merge_command`, `is_pr_checks_command`, `verbs`, `first_verb`.
 
-- `parse_shell_action` returns a conservative `ShellAction` with ordered `ShellSegment` values, connectors, redirection shapes, env assignments, cwd mutations and opaque/swallow flags.
-- All exported shapes are value-free: no raw arguments, paths, URLs, env values or heredoc bodies.
-- Unsupported or ambiguous shell constructs fail closed to opaque instead of being guessed.
+## Supported shell subset
+
+- single and double quotes, backslash escapes, line continuations and comments
+- connectors and pipelines: `;`, newline, `&&`, `||`, `|`, `|&`, `&`
+- redirections and fd duplication: `>`, `>>`, `>|`, `2>&1`, `&>`, `<`, `<>`, `/dev/null`
+- heredocs `<<` and `<<-` with quoted delimiter detection, bodies skipped
+- here-strings `<<<`
+- prefix and standalone `env` assignments, `export` style env mutation counts
+- `cd` targets reduced to shapes such as `relative`, `absolute`, `parent`, `home`, `dash`, `dynamic`
+- generic wrapper prefixes such as `sudo`, `env`, `timeout`, `time`
+- subshells `(...)` modeled as isolated segments with their own state
+- bounded input, depth, segment, token and heredoc caps
+
+Command substitution `$(...)`, arithmetic `$((...))`, backticks, process
+substitution and brace groups are recognized structurally but never guessed:
+they are marked opaque and fail closed to the conservative `Destroy` effect.
+
+## Opaque fail-closed rule
+
+Ambiguous, malformed, unterminated or unsupported constructs set `opaque` on
+the affected segment and `has_opaque` on the action. An opaque action has the
+`Destroy` effect. Unrecognized programs also classify as `Destroy`. Effects are
+never silently dropped when a command is split into segments.
+
+The structured shapes `shell_action_shape` and `segment_shape` are value-free:
+they carry verbs, operators, counts and flags, but never raw arguments, paths,
+URLs, env values or heredoc bodies.
+
+## Non-execution guarantee
+
+The parser only inspects bytes. It does not spawn a shell, run a process,
+source a file, expand variables or touch the filesystem or network.
+
+## File layout
+
+- `types.blood`: `Effect`, `ShellOp`, `ShellSegment`, `ShellAction`, caps and scanner structs
+- `word.blood`: word-level parser helpers
+- `word_clean.blood`: quote scrubbing, splitting, heredoc stripping, verbs
+- `scan.blood`: quote and nesting scanners, redirection target classification
+- `redir.blood`: redirection, heredoc and fd duplication parsing
+- `step.blood`: one step per recognized shell character or token class
+- `driver.blood`: segment finishing, connector handling, parse driver
+- `classify.blood`: program effect classification tables and rules
+- `profile.blood`: `ShellProfile`, `shell_profile`, `shell_effect` and signals
+- `action.blood`: conservative action builder and opaque fallbacks
+- `shape.blood`: value-free action and segment shapes
+- `*_tests.blood`: parser, clean-word and profile test suites
+
+## License
+
+MIT. See `LICENSE`.

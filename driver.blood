@@ -1,0 +1,158 @@
+namespace shell
+
+fn sh_finish_segment(move acc: ShAcc) -> ShellSegment {
+    if acc.subshell {
+        let eff: Effect = if acc.opaque { .Destroy } else { acc.sub_effect }
+        let cd = if acc.sub_any_cwd { "subshell" } else { "none" }
+        ShellSegment {
+            verb: "subshell",
+            effect: eff,
+            is_test: acc.sub_test,
+            is_push: acc.sub_push,
+            is_merge: acc.sub_merge,
+            is_pr_checks: acc.sub_checks,
+            is_check: acc.sub_check,
+            is_swallow: false,
+            redir_in: acc.redir_in,
+            redir_out: acc.redir_out,
+            redir_append: acc.redir_append,
+            redir_order: acc.redir_order,
+            redir_to_file: acc.redir_to_file,
+            redir_to_devnull: acc.redir_to_devnull,
+            fd_dup: acc.fd_dup,
+            heredoc_count: acc.heredoc_count,
+            heredoc_quoted: acc.heredoc_quoted,
+            env_count: acc.env_count,
+            cd_target: cd,
+            subshell: true,
+            substitution: acc.substitution,
+            process_sub: acc.process_sub,
+            opaque: acc.opaque,
+        }
+    } else {
+        let text = std.text.from_utf8_lossy(acc.cmd.view_of())
+        let p = shell_profile(text)
+        let eff: Effect = .Read
+        if acc.colon_cmd {
+            eff = .Read
+            if acc.substitution || acc.process_sub || acc.opaque { eff = .Destroy }
+            else if acc.redir_to_file { eff = .Local }
+        } else {
+            eff = p.effect
+            if acc.substitution || acc.process_sub { eff = .Destroy }
+            if acc.redir_to_file { eff = sh_stronger(eff, .Local) }
+            if acc.opaque { eff = .Destroy }
+        }
+        let verb = if acc.cd_target != "none" { "cd" }
+            else if acc.swallow_verb != "" { acc.swallow_verb.clone() }
+            else if p.verbs.len() > 0 { p.verbs[0].clone() }
+            else { "" }
+        let is_test = p.is_test
+        let is_pr_checks = p.is_pr_checks
+        ShellSegment {
+            verb: verb,
+            effect: eff,
+            is_test: is_test,
+            is_push: p.is_push,
+            is_merge: p.is_merge,
+            is_pr_checks: is_pr_checks,
+            is_check: is_test || is_pr_checks,
+            is_swallow: acc.swallow_verb != "",
+            redir_in: acc.redir_in,
+            redir_out: acc.redir_out,
+            redir_append: acc.redir_append,
+            redir_order: acc.redir_order,
+            redir_to_file: acc.redir_to_file,
+            redir_to_devnull: acc.redir_to_devnull,
+            fd_dup: acc.fd_dup,
+            heredoc_count: acc.heredoc_count,
+            heredoc_quoted: acc.heredoc_quoted,
+            env_count: acc.env_count,
+            cd_target: acc.cd_target,
+            subshell: false,
+            substitution: acc.substitution,
+            process_sub: acc.process_sub,
+            opaque: acc.opaque,
+        }
+    }
+}
+
+fn sh_finalize(mut sc: ShScan) {
+    sh_flush_word(mut sc)
+    if !sc.acc.has_content { return }
+    if sc.segs.len() >= SH_MAX_SEGMENTS { sc.overflow = true; return }
+    let seg = sh_finish_segment(move sc.acc)
+    sc.acc = sh_empty_acc()
+    sc.segs.push(seg)
+    sc.ops.push(sc.pending_op)
+    sc.pending_op = .Start
+    sc.explicit_pending = false
+}
+
+fn sh_apply_connector(mut sc: ShScan, op: ShellOp) {
+    sh_flush_word(mut sc)
+    if sc.acc.has_content {
+        sh_finalize(mut sc)
+    } else {
+        sc.forced_opaque = true
+    }
+    sc.pending_op = op
+    sc.explicit_pending = true
+}
+
+fn sh_finish_action(move sc: ShScan) -> ShellAction {
+    sh_flush_word(mut sc)
+    if sc.acc.has_content { sh_finalize(mut sc) }
+    if sc.pending_op != .Start && sc.explicit_pending {
+        sc.ops.push(sc.pending_op)
+        if sc.pending_op == .And || sc.pending_op == .Or
+            || sc.pending_op == .Pipe || sc.pending_op == .PipeBoth {
+            sc.forced_opaque = true
+        }
+    }
+    if sc.pending_heredocs.len() > 0 { sc.forced_opaque = true }
+    if sc.overflow { return sh_opaque_action() }
+    sh_build_action(move sc.segs, move sc.ops, sc.forced_opaque)
+}
+
+fn sh_parse_depth(command: str, depth: u64) -> ShellAction {
+    if depth > SH_MAX_DEPTH || command.len() > SH_MAX_INPUT {
+        return sh_opaque_action()
+    }
+    let pending: Vec<ShHeredoc> = []
+    let sc = ShScan {
+        s: command.clone(),
+        i: 0,
+        word: std.bytes.Bytes.new(),
+        acc: sh_empty_acc(),
+        segs: [],
+        ops: [],
+        pending_op: .Start,
+        explicit_pending: false,
+        pending_heredocs: pending,
+        heredoc_total: 0,
+        token_count: 0,
+        overflow: false,
+        forced_opaque: false,
+    }
+    let n = command.len()
+    while sc.i < n {
+        if sc.overflow { return sh_opaque_action() }
+        if sh_step_escape(mut sc) { continue }
+        if sh_step_space(mut sc) { continue }
+        if sh_step_comment(mut sc) { continue }
+        if sh_step_newline(mut sc) { continue }
+        if sh_step_expansion(mut sc) { continue }
+        if sh_step_group(mut sc, depth) { continue }
+        if sh_step_redir(mut sc) { continue }
+        if sh_step_connector(mut sc) { continue }
+        sh_step_word(mut sc)
+    }
+    sh_finish_action(move sc)
+}
+
+/// Parses a compound shell command conservatively without executing or
+/// evaluating anything. Ambiguous or unsupported input yields an opaque action.
+pub fn parse_shell_action(command: str) -> ShellAction {
+    sh_parse_depth(command, 0)
+}

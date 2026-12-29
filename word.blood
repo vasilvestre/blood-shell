@@ -1,0 +1,129 @@
+namespace shell
+
+const SH_WRAPPERS: [str; 14] = [
+    "sudo", "timeout", "time", "nohup", "rtk", "command", "exec", "env",
+    "nice", "stdbuf", "chronic", "setsid", "doas", "builtin",
+]
+
+fn sh_is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn sh_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn sh_is_alnum(b: u8) -> bool { sh_is_alpha(b) || sh_is_digit(b) }
+fn sh_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+fn sh_push_str(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() { b.push_byte(s.byte(i)); i += 1 }
+}
+
+fn sh_word_text(sc: ShScan) -> str {
+    std.text.from_utf8_lossy(sc.word.view_of())
+}
+
+fn sh_is_env_assignment(w: str) -> bool {
+    if w.len() < 2 || !w.contains("=") { return false }
+    let eq = w.find("=") ?? 0
+    if eq == 0 { return false }
+    let first = w.byte(0)
+    if !(sh_is_alpha(first) || first == '_') { return false }
+    let i: u64 = 1
+    while i < eq {
+        let b = w.byte(i)
+        if !(sh_is_alnum(b) || b == '_') { return false }
+        i += 1
+    }
+    true
+}
+
+fn sh_in_wrappers(w: str) -> bool {
+    for x in SH_WRAPPERS { if x == w { return true } }
+    false
+}
+
+fn sh_is_duration(w: str) -> bool {
+    if w.len() == 0 || !sh_is_digit(w.byte(0)) { return false }
+    let i: u64 = 0
+    while i < w.len() && sh_is_digit(w.byte(i)) { i += 1 }
+    if i < w.len() {
+        let b = w.byte(i)
+        if !(b == 's' || b == 'm' || b == 'h') { return false }
+        if i + 1 != w.len() { return false }
+    }
+    true
+}
+
+fn sh_bare_word(w: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        if b == '\\' && i + 1 < w.len() { out.push_byte(w.byte(i + 1)); i += 2 }
+        else if b == '\'' || b == '"' { i += 1 }
+        else { out.push_byte(b); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn sh_cd_shape(w: str) -> str {
+    let t = sh_bare_word(w)
+    if t.len() == 0 { return "dynamic" }
+    if t == "-" { return "dash" }
+    if t.starts_with("~") { return "home" }
+    if t.starts_with("/") { return "absolute" }
+    if t == ".." || t.starts_with("../") || t.contains("/../") || t.ends_with("/..") { return "parent" }
+    if t.contains("$") || t.contains("`") || t.contains("*") || t.contains("?") || t.contains("[") {
+        return "dynamic"
+    }
+    "relative"
+}
+
+fn sh_is_comment_pos(s: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let p = s.byte(i - 1)
+    sh_is_space(p) || p == ';' || p == '|' || p == '&' || p == '(' || p == ')' || p == '{' || p == '}'
+}
+
+fn sh_match_group(s: str, open_pos: u64, open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 0
+    let i: u64 = open_pos
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            i += 1
+            while i < s.len() && s.byte(i) != '\'' { i += 1 }
+            if i < s.len() { i += 1 }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < s.len() && s.byte(i) != '"' {
+                if s.byte(i) == '\\' && i + 1 < s.len() { i += 2 } else { i += 1 }
+            }
+            if i < s.len() { i += 1 }
+            continue
+        }
+        if b == '`' {
+            i += 1
+            while i < s.len() && s.byte(i) != '`' {
+                if s.byte(i) == '\\' && i + 1 < s.len() { i += 2 } else { i += 1 }
+            }
+            if i < s.len() { i += 1 }
+            continue
+        }
+        if b == '\\' && i + 1 < s.len() { i += 2; continue }
+        if b == open { depth += 1 }
+        else if b == close {
+            if depth == 1 { return .Some(i + 1) }
+            if depth > 1 { depth -= 1 }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn sh_push_slice(mut sc: ShScan, start: u64, end: u64) {
+    let i = start
+    while i < end && i < sc.s.len() {
+        sc.word.push_byte(sc.s.byte(i))
+        i += 1
+    }
+}
