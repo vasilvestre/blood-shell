@@ -53,6 +53,19 @@ Command substitution `$(...)`, arithmetic `$((...))`, backticks, process
 substitution and brace groups are recognized structurally but never guessed:
 they are marked opaque and fail closed to the conservative `Destroy` effect.
 
+## Inline Python scripts
+
+Quoted heredoc bodies and literal `-c` arguments for `python` and `python3`
+become a value-free `ShellScript` fact on the segment. A lexical scan detects
+imports and calls without executing, importing or evaluating the source, and
+produces `ScriptSignals` plus a conservative effect. Unquoted heredocs with
+`$` or backtick expansion, script file arguments, `-m`, unsupported flags,
+external stdin pipelines and incomplete bodies stay `Destroy`.
+
+`script_shape` formats a deterministic token such as `py:hd:q:sr`: language,
+form, quoting and fixed-order signal codes. It never contains source, SQL,
+paths, imports or identifiers.
+
 ## Opaque fail-closed rule
 
 Ambiguous, malformed, unterminated or unsupported constructs set `opaque` on
@@ -80,9 +93,14 @@ source a file, expand variables or touch the filesystem or network.
 - `driver.blood`: segment finishing, connector handling, parse driver
 - `classify.blood`: program effect classification tables and rules
 - `profile.blood`: `ShellProfile`, `shell_profile`, `shell_effect` and signals
+- `script.blood`: inline Python script detection and analyzer entry
+- `python_lex.blood`: bounded Python lexical tokenizer and argument readers
+- `python_state.blood`: Python import bindings, calls and lexical state
+- `python_rules.blood`: Python module effects and SQL keyword facts
+- `python_calls.blood`: Python call, open, sqlite and method classification
 - `action.blood`: conservative action builder and opaque fallbacks
-- `shape.blood`: value-free action and segment shapes
-- `*_tests.blood`: parser, clean-word and profile test suites
+- `shape.blood`: value-free action, segment and script shapes
+- `*_tests.blood`: parser, clean-word, profile and script test suites
 
 ## License
 

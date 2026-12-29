@@ -28,33 +28,42 @@ fn sh_finish_segment(move acc: ShAcc) -> ShellSegment {
             substitution: acc.substitution,
             process_sub: acc.process_sub,
             opaque: acc.opaque,
+            script: .None,
         }
     } else {
         let text = std.text.from_utf8_lossy(acc.cmd.view_of())
-        let p = shell_profile(text)
-        let eff: Effect = .Read
+        let leaf = sh_leaf_profile(text)
+        let script = sh_detect_script(acc.prog, acc.args, acc.heredocs, acc.piped_in)
+        let has_script = script is .Some
+        let script_opaque = false
+        let script_eff: Effect = .Read
+        if script is .Some(sc) {
+            script_opaque = sc.opaque
+            script_eff = sc.effect
+        }
+        let eff: Effect = if has_script { script_eff } else { leaf.effect }
+        let opaque = acc.opaque || script_opaque
         if acc.colon_cmd {
             eff = .Read
-            if acc.substitution || acc.process_sub || acc.opaque { eff = .Destroy }
+            if acc.substitution || acc.process_sub || opaque { eff = .Destroy }
             else if acc.redir_to_file { eff = .Local }
         } else {
-            eff = p.effect
             if acc.substitution || acc.process_sub { eff = .Destroy }
             if acc.redir_to_file { eff = sh_stronger(eff, .Local) }
-            if acc.opaque { eff = .Destroy }
+            if opaque { eff = .Destroy }
         }
         let verb = if acc.cd_target != "none" { "cd" }
             else if acc.swallow_verb != "" { acc.swallow_verb.clone() }
-            else if p.verbs.len() > 0 { p.verbs[0].clone() }
+            else if leaf.verbs.len() > 0 { leaf.verbs[0].clone() }
             else { "" }
-        let is_test = p.is_test
-        let is_pr_checks = p.is_pr_checks
+        let is_test = leaf.is_test
+        let is_pr_checks = leaf.is_pr_checks
         ShellSegment {
             verb: verb,
             effect: eff,
             is_test: is_test,
-            is_push: p.is_push,
-            is_merge: p.is_merge,
+            is_push: leaf.is_push,
+            is_merge: leaf.is_merge,
             is_pr_checks: is_pr_checks,
             is_check: is_test || is_pr_checks,
             is_swallow: acc.swallow_verb != "",
@@ -72,7 +81,8 @@ fn sh_finish_segment(move acc: ShAcc) -> ShellSegment {
             subshell: false,
             substitution: acc.substitution,
             process_sub: acc.process_sub,
-            opaque: acc.opaque,
+            opaque: opaque,
+            script: script,
         }
     }
 }
@@ -98,6 +108,7 @@ fn sh_apply_connector(mut sc: ShScan, op: ShellOp) {
     }
     sc.pending_op = op
     sc.explicit_pending = true
+    sc.acc.piped_in = op == .Pipe || op == .PipeBoth
 }
 
 fn sh_finish_action(move sc: ShScan) -> ShellAction {

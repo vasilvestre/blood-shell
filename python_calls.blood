@@ -1,0 +1,337 @@
+namespace shell
+
+const PY_SAFE_TARGETS: [str; 14] = [
+    "json", "re", "math", "collections", "itertools", "datetime", "textwrap",
+    "base64", "hashlib", "csv", "argparse", "glob", "io", "urllib.parse",
+]
+
+fn sh_py_target_under(target: str, module: str) -> bool {
+    if target == module { return true }
+    if target.starts_with(module) && target.len() > module.len()
+        && target.byte(module.len()) == '.' {
+        return true
+    }
+    false
+}
+
+fn sh_py_open_call(mut st: PyState, tokens: Vec<PyTok>, a: u64, b: u64, mode_pos: u64) {
+    let mode = sh_py_positional_arg(tokens, a, b, mode_pos)
+    let chosen = if mode.present { mode } else { sh_py_keyword_arg(tokens, a, b, "mode") }
+    if chosen.present {
+        if !chosen.literal {
+            st.dynamic = true
+            st.file_write = true
+            sh_py_raise(mut st, .Local)
+            return
+        }
+        let m = chosen.text
+        if m.contains("w") || m.contains("a") || m.contains("x") || m.contains("+") {
+            st.file_write = true
+            sh_py_raise(mut st, .Local)
+        } else {
+            st.file_read = true
+            sh_py_raise(mut st, .Read)
+        }
+    } else {
+        st.file_read = true
+        sh_py_raise(mut st, .Read)
+    }
+}
+
+fn sh_py_sql_call(mut st: PyState, tokens: Vec<PyTok>, a: u64, b: u64) {
+    let arg = sh_py_positional_arg(tokens, a, b, 0)
+    let chosen = if arg.present { arg } else { sh_py_keyword_arg(tokens, a, b, "sql") }
+    if !chosen.present || !chosen.literal {
+        st.dynamic = true
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    let facts = sh_sql_facts(chosen.text)
+    if facts.destructive {
+        st.sqlite_write = true
+        st.delete = true
+        sh_py_raise(mut st, .Destroy)
+    } else if facts.write {
+        st.sqlite_write = true
+        sh_py_raise(mut st, .Local)
+    } else if facts.read {
+        st.sqlite_read = true
+        sh_py_raise(mut st, .Read)
+    } else {
+        sh_py_mark_opaque(mut st)
+    }
+}
+
+fn sh_py_connect_call(mut st: PyState, tokens: Vec<PyTok>, a: u64, b: u64) {
+    let path = sh_py_positional_arg(tokens, a, b, 0)
+    let chosen = if path.present { path } else { sh_py_keyword_arg(tokens, a, b, "database") }
+    let uri = sh_py_keyword_arg(tokens, a, b, "uri")
+    let uri_true = uri.present && uri.literal
+        && (uri.text == "True" || uri.text == "true")
+    if chosen.present && chosen.literal {
+        let p = chosen.text
+        if p == ":memory:" {
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        if uri_true && (p.contains("mode=ro") || p.contains("immutable=1")) {
+            st.sqlite_read = true
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+    } else {
+        st.dynamic = true
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+    }
+}
+
+fn sh_py_apply_os_method(mut st: PyState, m: str) {
+    if in_words(["getcwd", "getcwdb", "listdir", "scandir", "stat", "lstat", "access",
+        "readlink", "realpath", "walk", "fspath", "getenv", "getpid", "getppid", "uname",
+        "cpu_count", "get_terminal_size"], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["mkdir", "makedirs"], m) {
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    if in_words(["write", "pwrite", "writev"], m) {
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    if in_words(["read", "pread"], m) {
+        st.file_read = true
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["remove", "unlink", "rmdir", "removedirs", "rename", "replace", "renames"], m) {
+        st.delete = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if in_words(["chmod", "chown", "lchown", "chflags"], m) {
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if in_words(["kill", "killpg", "system", "popen"], m) {
+        st.process = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if m.starts_with("spawn") || m.starts_with("exec") {
+        st.process = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    sh_py_mark_opaque(mut st)
+}
+
+fn sh_py_apply_shutil_method(mut st: PyState, m: str) {
+    if in_words(["copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "copyfileobj"], m) {
+        st.file_read = true
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    if in_words(["rmtree", "move", "rename", "replace"], m) {
+        st.delete = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if in_words(["disk_usage", "which", "get_archive_formats", "get_unpack_formats"], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    sh_py_mark_opaque(mut st)
+}
+
+fn sh_py_apply_tempfile_method(mut st: PyState, m: str) {
+    if in_words(["gettempdir", "gettempdirb", "gettempprefix", "gettempprefixb"], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["NamedTemporaryFile", "TemporaryFile", "TemporaryDirectory", "mkstemp",
+        "mkdtemp", "mktemp", "SpooledTemporaryFile"], m) {
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    sh_py_mark_opaque(mut st)
+}
+
+fn sh_py_apply_method(mut st: PyState, m: str, tokens: Vec<PyTok>, a: u64, b: u64) {
+    if in_words(["execute", "executemany", "executescript"], m) {
+        sh_py_sql_call(mut st, tokens, a, b)
+        return
+    }
+    if m == "open" {
+        sh_py_open_call(mut st, tokens, a, b, 0)
+        return
+    }
+    if in_words(["write_text", "write_bytes", "touch", "mkdir", "writerow", "writerows"], m) {
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    if in_words(["read_text", "read_bytes"], m) {
+        st.file_read = true
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["exists", "is_file", "is_dir", "is_symlink", "is_absolute", "is_reserved",
+        "stat", "lstat", "iterdir", "glob", "rglob", "resolve", "absolute", "as_posix",
+        "as_uri", "samefile", "joinpath", "with_name", "with_suffix", "with_stem", "match",
+        "relative_to", "cwd", "home", "expanduser"], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["unlink", "rmdir", "rename", "remove", "rmtree", "move", "kill", "killpg",
+        "chmod", "chown", "lchown"], m) {
+        st.delete = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if in_words(["write", "writelines", "writeall", "truncate"], m) {
+        st.file_write = true
+        sh_py_raise(mut st, .Local)
+        return
+    }
+    if in_words(["read", "readline", "readlines", "readinto", "seek", "tell"], m) {
+        st.file_read = true
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words(["close", "flush"], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if in_words([
+        "append", "clear", "copy", "count", "decode", "encode", "endswith", "extend", "find",
+        "format", "format_map", "get", "getvalue", "index", "insert", "isalnum", "isalpha",
+        "isascii", "isdecimal", "isdigit", "isidentifier", "islower", "isnumeric",
+        "isprintable", "isspace", "istitle", "isupper", "items", "join", "keys", "ljust",
+        "lower", "lstrip", "maketrans", "partition", "pop", "popitem", "removeprefix",
+        "removesuffix", "replace", "rfind", "rindex", "rjust", "rpartition", "rsplit",
+        "rstrip", "setdefault", "split", "splitlines", "startswith", "strip", "swapcase",
+        "title", "translate", "upper", "values", "zfill", "add", "discard", "difference",
+        "intersection", "issubset", "issuperset", "symmetric_difference", "union", "update",
+        "most_common", "elements", "total", "bit_length", "to_bytes", "from_bytes", "hex",
+        "expandtabs", "casefold", "center", "sort", "reverse", "capitalize",
+    ], m) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    sh_py_mark_opaque(mut st)
+}
+
+fn sh_py_apply_builtin(mut st: PyState, name: str, tokens: Vec<PyTok>, a: u64, b: u64) {
+    if name == "open" {
+        sh_py_open_call(mut st, tokens, a, b, 1)
+        return
+    }
+    if in_words(["eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr",
+        "globals", "locals", "vars", "breakpoint"], name) {
+        st.dynamic = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if in_words(["print", "len", "range", "str", "int", "float", "bool", "list", "dict",
+        "set", "tuple", "sum", "min", "max", "sorted", "enumerate", "zip", "map", "filter",
+        "any", "all", "abs", "round", "repr", "isinstance", "issubclass", "format", "chr",
+        "ord", "hex", "bin", "oct", "bytes", "bytearray", "frozenset", "reversed", "slice",
+        "iter", "next", "pow", "hash", "divmod", "callable", "ascii", "input", "type",
+        "id", "object", "super"], name) {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    sh_py_mark_opaque(mut st)
+}
+
+fn sh_py_apply_target(mut st: PyState, target: str, tokens: Vec<PyTok>, a: u64, b: u64) {
+    if target == "open" || target == "builtins.open" || target == "io.open" {
+        sh_py_open_call(mut st, tokens, a, b, 1)
+        return
+    }
+    if target.starts_with("builtins.") {
+        sh_py_apply_builtin(mut st, sh_py_last_segment(target), tokens, a, b)
+        return
+    }
+    if sh_py_target_under(target, "pathlib") {
+        if target == "pathlib.Path" || target == "pathlib.PurePath"
+            || target == "pathlib.PosixPath" || target == "pathlib.WindowsPath"
+            || target == "pathlib.PurePosixPath" || target == "pathlib.PureWindowsPath" {
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        sh_py_apply_method(mut st, sh_py_last_segment(target), tokens, a, b)
+        return
+    }
+    if sh_py_target_under(target, "os.path") {
+        sh_py_raise(mut st, .Read)
+        return
+    }
+    if sh_py_target_under(target, "os") {
+        sh_py_apply_os_method(mut st, sh_py_last_segment(target))
+        return
+    }
+    if sh_py_target_under(target, "shutil") {
+        sh_py_apply_shutil_method(mut st, sh_py_last_segment(target))
+        return
+    }
+    if sh_py_target_under(target, "sqlite3") {
+        let m = sh_py_last_segment(target)
+        if m == "connect" {
+            sh_py_connect_call(mut st, tokens, a, b)
+            return
+        }
+        if in_words(["Row", "Error", "Warning", "DatabaseError", "IntegrityError",
+            "OperationalError", "ProgrammingError", "InterfaceError", "InternalError",
+            "DataError", "NotSupportedError", "complete_statement"], m) {
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        sh_py_mark_opaque(mut st)
+        return
+    }
+    if sh_py_target_under(target, "tempfile") {
+        sh_py_apply_tempfile_method(mut st, sh_py_last_segment(target))
+        return
+    }
+    if sh_py_target_under(target, "subprocess") {
+        st.process = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if sh_py_target_under(target, "importlib") || sh_py_target_under(target, "ctypes") {
+        st.dynamic = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if sh_py_target_under(target, "pickle") {
+        st.dynamic = true
+        sh_py_raise(mut st, .Destroy)
+        return
+    }
+    if sh_py_target_under(target, "requests") || sh_py_target_under(target, "http.client")
+        || sh_py_target_under(target, "socket") || sh_py_target_under(target, "ftplib")
+        || sh_py_target_under(target, "smtplib") || sh_py_target_under(target, "urllib.request") {
+        st.network = true
+        sh_py_raise(mut st, .Remote)
+        return
+    }
+    let mi: u64 = 0
+    while mi < PY_SAFE_TARGETS.len() {
+        if sh_py_target_under(target, PY_SAFE_TARGETS[mi]) {
+            sh_py_raise(mut st, .Read)
+            return
+        }
+        mi += 1
+    }
+    sh_py_apply_builtin(mut st, target, tokens, a, b)
+}

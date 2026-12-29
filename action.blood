@@ -25,6 +25,7 @@ fn sh_opaque_segment() -> ShellSegment {
         substitution: false,
         process_sub: false,
         opaque: true,
+        script: .None,
     }
 }
 

@@ -251,7 +251,8 @@ fn verbs_of_clean(clean: str) -> Vec<str> {
 
 /// Names of what a command runs, without arguments: `git push`, `gh pr merge`, `sync.sh`.
 pub fn verbs(command: str) -> Vec<str> {
-    verbs_of_clean(scrub_quotes(strip_heredocs(command)))
+    let action = parse_shell_action(command)
+    sh_verbs_of_action(action)
 }
 
 /// First command name of a shell command, arguments removed.

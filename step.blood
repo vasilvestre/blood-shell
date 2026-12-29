@@ -38,14 +38,15 @@ fn sh_step_comment(mut sc: ShScan) -> bool {
 fn sh_step_newline(mut sc: ShScan) -> bool {
     if sc.s.byte(sc.i) != '\n' { return false }
     sh_flush_word(mut sc)
+    sc.i += 1
+    let pos = sc.i
+    sc.i = sh_skip_heredocs(mut sc, mut pos)
+    sh_attach_heredocs(mut sc)
     if sc.acc.has_content {
         sh_finalize(mut sc)
         sc.pending_op = .Seq
         sc.explicit_pending = false
     }
-    sc.i += 1
-    let pos = sc.i
-    sc.i = sh_skip_heredocs(mut sc, mut pos)
     true
 }
 
@@ -124,7 +125,7 @@ fn sh_parse_paren_group(mut sc: ShScan, depth: u64) {
 }
 
 fn sh_enter_subshell(mut sc: ShScan, depth: u64, end: u64) {
-    let inner = if end > sc.i + 1 { sc.s[sc.i + 1..end - 1] } else { "" }
+    let inner = if end > sc.i + 1 { sc.s[sc.i + 1..end - 1].clone() } else { "" }
     let empty_inner = inner.trim().is_empty()
     let act = sh_parse_depth(inner, depth + 1)
     sc.acc.subshell = true

@@ -11,16 +11,39 @@ fn sh_skip_heredocs(mut sc: ShScan, mut pos: u64) -> u64 {
     let h: u64 = 0
     while h < sc.pending_heredocs.len() {
         let delim = sc.pending_heredocs[h].delim.clone()
+        let strip_tabs = sc.pending_heredocs[h].strip_tabs
         let matched = false
+        let body = std.bytes.Bytes.new()
+        let body_len: u64 = 0
+        let overflow = false
         while pos <= sc.s.len() && !matched {
             let end = pos
             while end < sc.s.len() && sc.s.byte(end) != '\n' { end += 1 }
-            let line = sc.s[pos..end]
             let next = if end < sc.s.len() { end + 1 } else { end }
-            if line.trim() == delim {
+            let line_start = pos
+            if strip_tabs {
+                while line_start < end && sc.s.byte(line_start) == '\t' {
+                    line_start += 1
+                }
+            }
+            let line = sc.s[line_start..end]
+            if line == delim {
                 matched = true
                 pos = next
             } else {
+                let with_nl = end < sc.s.len()
+                let add_len = line.len() + (if with_nl { 1 } else { 0 })
+                if body_len + add_len > SH_MAX_SCRIPT_BYTES {
+                    overflow = true
+                } else {
+                    let bi: u64 = 0
+                    while bi < line.len() {
+                        body.push_byte(line.byte(bi))
+                        bi += 1
+                    }
+                    if with_nl { body.push_byte('\n') }
+                }
+                body_len += add_len
                 pos = next
                 if end >= sc.s.len() { break }
             }
@@ -30,10 +53,25 @@ fn sh_skip_heredocs(mut sc: ShScan, mut pos: u64) -> u64 {
             sc.pending_heredocs.clear()
             return sc.s.len()
         }
+        sc.pending_heredocs[h].complete = true
+        sc.pending_heredocs[h].body_len = body_len
+        sc.pending_heredocs[h].overflow = overflow
+        if !overflow {
+            sc.pending_heredocs[h].body = std.text.from_utf8_lossy(body.view_of())
+        }
         h += 1
     }
-    sc.pending_heredocs.clear()
     pos
+}
+
+fn sh_attach_heredocs(mut sc: ShScan) {
+    if sc.pending_heredocs.len() == 0 { return }
+    let ps = std.mem.take(mut sc.pending_heredocs)
+    if sc.acc.heredocs.len() == 0 {
+        sc.acc.heredocs = ps
+    } else {
+        sc.forced_opaque = true
+    }
 }
 
 fn sh_note_out(mut sc: ShScan, append: bool, k: ShTarget) {
@@ -196,7 +234,8 @@ fn sh_read_heredoc_delim(mut sc: ShScan) -> ShDelim {
 
 fn sh_parse_heredoc(mut sc: ShScan) {
     let n = sc.s.len()
-    if sc.i < n && sc.s.byte(sc.i) == '-' { sc.i += 1 }
+    let strip_tabs = false
+    if sc.i < n && sc.s.byte(sc.i) == '-' { strip_tabs = true; sc.i += 1 }
     while sc.i < n && (sc.s.byte(sc.i) == ' ' || sc.s.byte(sc.i) == '\t') {
         sc.i += 1
     }
@@ -212,7 +251,15 @@ fn sh_parse_heredoc(mut sc: ShScan) {
     sc.acc.redir_order.push("h")
     sc.heredoc_total += 1
     if sc.heredoc_total > SH_MAX_HEREDOCS { sc.overflow = true }
-    sc.pending_heredocs.push(ShHeredoc { delim: r.text })
+    sc.pending_heredocs.push(ShHeredoc {
+        delim: r.text,
+        quoted: r.quoted,
+        strip_tabs: strip_tabs,
+        body: "",
+        body_len: 0,
+        complete: false,
+        overflow: false,
+    })
 }
 
 fn sh_parse_in_redir(mut sc: ShScan) {

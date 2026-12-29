@@ -1,0 +1,105 @@
+namespace shell
+
+@derive(Copy)
+struct PyModuleInfo {
+    known: bool,
+    effect: Effect,
+    network: bool,
+    process: bool,
+}
+
+const PY_READ_MODULES: [str; 17] = [
+    "json", "re", "math", "collections", "itertools", "datetime", "textwrap",
+    "base64", "hashlib", "csv", "io", "argparse", "glob", "urllib.parse", "http",
+    "urllib", "urllib.error",
+]
+
+const PY_OS_MODULES: [str; 7] = [
+    "os", "os.path", "pathlib", "shutil", "sqlite3", "tempfile", "pickle",
+]
+
+const PY_REMOTE_MODULES: [str; 6] = [
+    "requests", "http.client", "socket", "ftplib", "smtplib", "urllib.request",
+]
+
+const PY_DESTROY_MODULES: [str; 3] = ["subprocess", "importlib", "ctypes"]
+
+fn sh_py_module_info(module: str) -> PyModuleInfo {
+    if in_words(PY_DESTROY_MODULES, module) {
+        let process = module == "subprocess"
+        return PyModuleInfo { known: true, effect: .Destroy, network: false, process: process }
+    }
+    if in_words(PY_REMOTE_MODULES, module) {
+        return PyModuleInfo { known: true, effect: .Remote, network: true, process: false }
+    }
+    if in_words(PY_READ_MODULES, module) || in_words(PY_OS_MODULES, module) {
+        return PyModuleInfo { known: true, effect: .Read, network: false, process: false }
+    }
+    PyModuleInfo { known: false, effect: .Destroy, network: false, process: false }
+}
+
+@derive(Copy)
+struct SqlFacts {
+    read: bool,
+    write: bool,
+    destructive: bool,
+}
+
+fn sh_sql_facts(sql: str) -> SqlFacts {
+    let read = false
+    let write = false
+    let destructive = false
+    let i: u64 = 0
+    let n = sql.len()
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' || b == '"' || b == '`' {
+            let q = b
+            i += 1
+            while i < n {
+                let c = sql.byte(i)
+                if c == q {
+                    if i + 1 < n && sql.byte(i + 1) == q {
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i += 2
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        if sh_py_is_alpha(b) || b == '_' {
+            let start = i
+            i += 1
+            while i < n && sh_py_is_ident_cont(sql.byte(i)) { i += 1 }
+            let low = ascii_lower(sub_copy(sql, start, i))
+            if low == "drop" || low == "delete" || low == "alter" || low == "truncate"
+                || low == "vacuum" || low == "attach" || low == "detach" {
+                destructive = true
+            } else if low == "insert" || low == "update" || low == "create" || low == "replace" {
+                write = true
+            } else if low == "select" || low == "explain" || low == "with" || low == "values" {
+                read = true
+            }
+            continue
+        }
+        i += 1
+    }
+    SqlFacts { read: read, write: write, destructive: destructive }
+}

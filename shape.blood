@@ -25,6 +25,67 @@ pub fn segment_shape(s: ShellSegment) -> str {
     out.push(s.redir_order)
     out.push(";in=${s.redir_in};out=${s.redir_out};app=${s.redir_append}")
     out.push(";hd=${s.heredoc_count};env=${s.env_count};cd=${s.cd_target}")
+    if s.script is .Some(sc) {
+        out.push(";s=")
+        out.push(script_shape(sc))
+    }
+    out
+}
+
+/// Value-free token for an analyzed inline script: language, form, quoting
+/// and fixed-order signal codes. It never includes source, SQL, paths or names.
+pub fn script_shape(s: ShellScript) -> str {
+    let out = ""
+    match s.lang {
+        .Python => out.push("py"),
+        .Unknown => out.push("unk"),
+    }
+    out.push(":")
+    match s.form {
+        .Heredoc => out.push("hd"),
+        .InlineArg => out.push("arg"),
+    }
+    out.push(":")
+    if s.quoted { out.push("q") } else { out.push("nq") }
+    out.push(":")
+    let sig = ""
+    if s.signals.file_read {
+        if sig != "" { sig.push("+") }
+        sig.push("fr")
+    }
+    if s.signals.file_write {
+        if sig != "" { sig.push("+") }
+        sig.push("fw")
+    }
+    if s.signals.delete {
+        if sig != "" { sig.push("+") }
+        sig.push("del")
+    }
+    if s.signals.sqlite_read {
+        if sig != "" { sig.push("+") }
+        sig.push("sr")
+    }
+    if s.signals.sqlite_write {
+        if sig != "" { sig.push("+") }
+        sig.push("sw")
+    }
+    if s.signals.network {
+        if sig != "" { sig.push("+") }
+        sig.push("net")
+    }
+    if s.signals.process {
+        if sig != "" { sig.push("+") }
+        sig.push("proc")
+    }
+    if s.signals.dynamic {
+        if sig != "" { sig.push("+") }
+        sig.push("dyn")
+    }
+    if s.signals.unknown {
+        if sig != "" { sig.push("+") }
+        sig.push("unk")
+    }
+    if sig == "" { out.push("none") } else { out.push(sig) }
     out
 }
 

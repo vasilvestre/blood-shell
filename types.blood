@@ -27,6 +27,47 @@ pub fn Effect.name(e: Effect) -> str {
     }
 }
 
+/// Language of an analyzed inline script.
+@derive(Copy, Eq)
+pub enum ScriptLang {
+    Python,
+    Unknown,
+}
+
+/// How an inline script reaches the interpreter.
+@derive(Copy, Eq)
+pub enum ScriptForm {
+    Heredoc,
+    InlineArg,
+}
+
+/// Structural signals found by a lexical scan of an inline script.
+@derive(Copy, Eq)
+pub struct ScriptSignals {
+    pub file_read: bool,
+    pub file_write: bool,
+    pub delete: bool,
+    pub sqlite_read: bool,
+    pub sqlite_write: bool,
+    pub network: bool,
+    pub process: bool,
+    pub dynamic: bool,
+    pub unknown: bool,
+}
+
+/// Facts about an inline script attached to one shell segment.
+pub struct ShellScript {
+    pub lang: ScriptLang,
+    pub form: ScriptForm,
+    pub quoted: bool,
+    pub signals: ScriptSignals,
+    pub effect: Effect,
+    pub opaque: bool,
+    pub source: str,
+    pub source_len: u64,
+    pub source_truncated: bool,
+}
+
 /// Connector or pipeline operator between shell segments. `Start` introduces
 /// the first segment of an action.
 @derive(Copy, Eq)
@@ -77,6 +118,7 @@ pub struct ShellSegment {
     pub substitution: bool,
     pub process_sub: bool,
     pub opaque: bool,
+    pub script: Option<ShellScript>,
 }
 
 /// Whole compound shell command: ordered segments and connectors, plus
@@ -109,6 +151,8 @@ const SH_MAX_DEPTH: u64 = 16
 const SH_MAX_SEGMENTS: u64 = 64
 const SH_MAX_TOKENS: u64 = 1024
 const SH_MAX_HEREDOCS: u64 = 8
+pub const SH_MAX_SCRIPT_BYTES: u64 = 16384
+pub const SH_MAX_SCRIPT_TOKENS: u64 = 4096
 
 @derive(Copy, Eq)
 enum ShTarget {
@@ -120,6 +164,12 @@ enum ShTarget {
 
 struct ShHeredoc {
     delim: str,
+    quoted: bool,
+    strip_tabs: bool,
+    body: str,
+    body_len: u64,
+    complete: bool,
+    overflow: bool,
 }
 
 struct ShAcc {
@@ -127,6 +177,10 @@ struct ShAcc {
     env_count: u64,
     cd_target: str,
     cd_pending: bool,
+    prog: str,
+    args: Vec<str>,
+    heredocs: Vec<ShHeredoc>,
+    piped_in: bool,
     swallow_verb: str,
     seen_program: bool,
     at_prefix: bool,
@@ -155,6 +209,15 @@ struct ShAcc {
     sub_dynamic: bool,
 }
 
+struct ShLeaf {
+    effect: Effect,
+    verbs: Vec<str>,
+    is_test: bool,
+    is_push: bool,
+    is_merge: bool,
+    is_pr_checks: bool,
+}
+
 struct ShScan {
     s: str,
     i: u64,
@@ -181,6 +244,10 @@ fn sh_empty_acc() -> ShAcc {
         env_count: 0,
         cd_target: "none",
         cd_pending: false,
+        prog: "",
+        args: [],
+        heredocs: [],
+        piped_in: false,
         swallow_verb: "",
         seen_program: false,
         at_prefix: true,

@@ -1,0 +1,313 @@
+namespace shell
+
+struct PyTok {
+    kind: u8,
+    text: str,
+}
+
+struct PyLex {
+    toks: Vec<PyTok>,
+    ok: bool,
+    overflow: bool,
+}
+
+struct PyStrRes {
+    next: u64,
+    text: str,
+    ok: bool,
+}
+
+struct PyArgStr {
+    present: bool,
+    literal: bool,
+    text: str,
+}
+
+fn sh_py_lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+fn sh_py_is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn sh_py_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn sh_py_is_ident_start(b: u8) -> bool { sh_py_is_alpha(b) || b == '_' }
+fn sh_py_is_ident_cont(b: u8) -> bool { sh_py_is_alpha(b) || sh_py_is_digit(b) || b == '_' }
+
+fn sh_py_prefix_has(w: str, ch: u8) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        if sh_py_lower_byte(w.byte(i)) == ch { return true }
+        i += 1
+    }
+    false
+}
+
+fn sh_py_is_string_prefix(w: str) -> bool {
+    if w.len() == 0 || w.len() > 2 { return false }
+    let i: u64 = 0
+    while i < w.len() {
+        let b = sh_py_lower_byte(w.byte(i))
+        if !(b == 'r' || b == 'u' || b == 'b' || b == 'f') { return false }
+        i += 1
+    }
+    true
+}
+
+fn sh_py_emit(mut toks: Vec<PyTok>, kind: u8, text: str) -> bool {
+    if toks.len() >= SH_MAX_SCRIPT_TOKENS { return true }
+    toks.push(PyTok { kind: kind, text: text.clone() })
+    false
+}
+
+fn sh_py_scan_string(source: str, start: u64, prefix: str) -> PyStrRes {
+    let q = source.byte(start)
+    let raw = sh_py_prefix_has(prefix, 'r')
+    let triple = start + 2 < source.len() && source.byte(start + 1) == q
+        && source.byte(start + 2) == q
+    let out = std.bytes.Bytes.new()
+    let i = if triple { start + 3 } else { start + 1 }
+    let done = false
+    let ok = true
+    while i < source.len() && !done && ok {
+        let b = source.byte(i)
+        if triple {
+            if b == q && i + 2 < source.len() && source.byte(i + 1) == q
+                && source.byte(i + 2) == q {
+                i += 3
+                done = true
+                continue
+            }
+        } else {
+            if b == q {
+                i += 1
+                done = true
+                continue
+            }
+            if b == '\n' {
+                ok = false
+                continue
+            }
+        }
+        if b == '\\' {
+            if i + 1 >= source.len() {
+                ok = false
+            } else {
+                let nb = source.byte(i + 1)
+                if nb == '\n' {
+                    i += 2
+                } else if raw {
+                    out.push_byte('\\')
+                    out.push_byte(nb)
+                    i += 2
+                } else if nb == 'n' {
+                    out.push_byte('\n')
+                    i += 2
+                } else if nb == 't' {
+                    out.push_byte('\t')
+                    i += 2
+                } else if nb == 'r' {
+                    out.push_byte('\r')
+                    i += 2
+                } else if nb == '\\' || nb == '\'' || nb == '"' {
+                    out.push_byte(nb)
+                    i += 2
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(nb)
+                    i += 2
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !done { ok = false }
+    PyStrRes {
+        next: i,
+        text: std.text.from_utf8_lossy(out.view_of()),
+        ok: ok,
+    }
+}
+
+fn sh_py_lex(source: str) -> PyLex {
+    let toks: Vec<PyTok> = []
+    let stack: Vec<u8> = []
+    let i: u64 = 0
+    let ok = true
+    let overflow = false
+    while i < source.len() && ok && !overflow {
+        if toks.len() >= SH_MAX_SCRIPT_TOKENS {
+            overflow = true
+            break
+        }
+        let b = source.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            if sh_py_emit(mut toks, 'p', "\n") { overflow = true; break }
+            i += 1
+            continue
+        }
+        if b == '#' {
+            while i < source.len() && source.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '\\' {
+            if i + 1 < source.len() && source.byte(i + 1) == '\n' {
+                i += 2
+                continue
+            }
+            ok = false
+            break
+        }
+        if b == '\'' || b == '"' {
+            let res = sh_py_scan_string(source, i, "")
+            if !res.ok { ok = false; break }
+            if sh_py_emit(mut toks, 's', res.text) { overflow = true; break }
+            i = res.next
+            continue
+        }
+        if sh_py_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < source.len() && sh_py_is_ident_cont(source.byte(i)) { i += 1 }
+            let word = sub_copy(source, start, i)
+            if i < source.len() && (source.byte(i) == '\'' || source.byte(i) == '"')
+                && sh_py_is_string_prefix(word) {
+                let res = sh_py_scan_string(source, i, word)
+                if !res.ok { ok = false; break }
+                let kind: u8 = if sh_py_prefix_has(word, 'f') { 'f' } else { 's' }
+                if sh_py_emit(mut toks, kind, res.text) { overflow = true; break }
+                i = res.next
+            } else {
+                if sh_py_emit(mut toks, 'i', word) { overflow = true; break }
+            }
+            continue
+        }
+        if sh_py_is_digit(b) {
+            i += 1
+            while i < source.len() {
+                let c = source.byte(i)
+                if sh_py_is_ident_cont(c) || c == '.' { i += 1 } else { break }
+            }
+            if sh_py_emit(mut toks, 'n', "") { overflow = true; break }
+            continue
+        }
+        if b == '(' { stack.push(')') }
+        else if b == '[' { stack.push(']') }
+        else if b == '{' { stack.push('}') }
+        else if b == ')' || b == ']' || b == '}' {
+            if stack.len() == 0 {
+                ok = false
+                break
+            }
+            let top: u8 = try { stack.pop()? } catch { std.NotFound { .. } => 0u8 }
+            if top != b {
+                ok = false
+                break
+            }
+        }
+        if sh_py_emit(mut toks, 'p', sub_copy(source, i, i + 1)) { overflow = true; break }
+        i += 1
+    }
+    if ok && stack.len() > 0 { ok = false }
+    PyLex { toks: toks, ok: ok, overflow: overflow }
+}
+
+fn sh_py_match_paren(tokens: Vec<PyTok>, lparen: u64) -> u64 {
+    let depth: u64 = 0
+    let i = lparen
+    while i < tokens.len() {
+        if tokens[i].kind == 'p' {
+            if tokens[i].text == "(" { depth += 1 }
+            else if tokens[i].text == ")" {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    lparen
+}
+
+fn sh_py_is_open_punct(t: str) -> bool { t == "(" || t == "[" || t == "{" }
+fn sh_py_is_close_punct(t: str) -> bool { t == ")" || t == "]" || t == "}" }
+
+fn sh_py_positional_arg(tokens: Vec<PyTok>, a: u64, b: u64, want: u64) -> PyArgStr {
+    let idx: u64 = 0
+    let arg_start = a
+    let depth: u64 = 0
+    let i = a
+    while i <= b {
+        let at_end = i == b
+        let is_sep = at_end
+        if !at_end && tokens[i].kind == 'p' {
+            let t = tokens[i].text
+            if sh_py_is_open_punct(t) { depth += 1 }
+            else if sh_py_is_close_punct(t) { if depth > 0 { depth -= 1 } }
+            else if t == "," && depth == 0 { is_sep = true }
+        }
+        if is_sep {
+            let is_kw = i > arg_start && tokens[arg_start].kind == 'i'
+                && arg_start + 1 < i && tokens[arg_start + 1].kind == 'p'
+                && tokens[arg_start + 1].text == "="
+            if !is_kw {
+                if idx == want {
+                    if i == arg_start {
+                        return PyArgStr { present: false, literal: false, text: "" }
+                    }
+                    if i == arg_start + 1 {
+                        let tok = tokens[arg_start]
+                        if tok.kind == 's' || tok.kind == 'i' {
+                            return PyArgStr { present: true, literal: true, text: tok.text.clone() }
+                        }
+                        return PyArgStr { present: true, literal: false, text: "" }
+                    }
+                    return PyArgStr { present: true, literal: false, text: "" }
+                }
+                idx += 1
+            }
+            arg_start = i + 1
+        }
+        i += 1
+    }
+    PyArgStr { present: false, literal: false, text: "" }
+}
+
+fn sh_py_keyword_arg(tokens: Vec<PyTok>, a: u64, b: u64, name: str) -> PyArgStr {
+    let depth: u64 = 0
+    let i = a
+    while i < b {
+        if depth == 0 && tokens[i].kind == 'i' && tokens[i].text == name
+            && i + 1 < b && tokens[i + 1].kind == 'p' && tokens[i + 1].text == "=" {
+            let vs = i + 2
+            let j = vs
+            let d: u64 = 0
+            while j < b {
+                if tokens[j].kind == 'p' {
+                    let t = tokens[j].text
+                    if sh_py_is_open_punct(t) { d += 1 }
+                    else if sh_py_is_close_punct(t) { if d > 0 { d -= 1 } }
+                    else if t == "," && d == 0 { break }
+                }
+                j += 1
+            }
+            if j == vs {
+                return PyArgStr { present: true, literal: false, text: "" }
+            }
+            if j == vs + 1 {
+                let tok = tokens[vs]
+                if tok.kind == 's' || tok.kind == 'i' {
+                    return PyArgStr { present: true, literal: true, text: tok.text.clone() }
+                }
+            }
+            return PyArgStr { present: true, literal: false, text: "" }
+        }
+        if tokens[i].kind == 'p' {
+            let t = tokens[i].text
+            if sh_py_is_open_punct(t) { depth += 1 }
+            else if sh_py_is_close_punct(t) { if depth > 0 { depth -= 1 } }
+        }
+        i += 1
+    }
+    PyArgStr { present: false, literal: false, text: "" }
+}

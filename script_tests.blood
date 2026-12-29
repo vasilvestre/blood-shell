@@ -1,0 +1,318 @@
+namespace shell
+
+priv fn py_empty_script() -> ShellScript {
+    ShellScript {
+        lang: .Unknown,
+        form: .Heredoc,
+        quoted: false,
+        signals: ScriptSignals {
+            file_read: false,
+            file_write: false,
+            delete: false,
+            sqlite_read: false,
+            sqlite_write: false,
+            network: false,
+            process: false,
+            dynamic: false,
+            unknown: true,
+        },
+        effect: .Destroy,
+        opaque: true,
+        source: "",
+        source_len: 0,
+        source_truncated: false,
+    }
+}
+
+priv fn seg_script(cmd: str) -> ShellScript {
+    let a = parse_shell_action(cmd)
+    if a.segments.len() == 0 { return py_empty_script() }
+    if a.segments[0].script is .Some(sc) { return sc.clone() }
+    py_empty_script()
+}
+
+test "python heredoc read-only sqlite is read" {
+    let cmd = "python3 - <<'PY'\nimport sqlite3\nconn = sqlite3.connect(\"file:db?mode=ro\", uri=True)\nconn.execute(\"SELECT * FROM t\")\nPY"
+    let a = parse_shell_action(cmd)
+    assert a.segments.len() == 1
+    assert a.effect == .Read
+    assert !a.has_opaque
+    let sc = seg_script(cmd)
+    assert sc.lang == .Python
+    assert sc.form == .Heredoc
+    assert sc.quoted
+    assert !sc.opaque
+    assert sc.effect == .Read
+    assert sc.signals.sqlite_read
+    assert !sc.signals.sqlite_write
+    assert !sc.signals.unknown
+    let sh = shell_action_shape(a)
+    let ss = script_shape(sc)
+    assert ss.contains("py:hd:q:")
+    assert ss.contains("sr")
+    assert sh.contains(";s=py:hd:q:")
+    assert !ss.contains("SELECT")
+    assert !ss.contains("mode=ro")
+    assert !sh.contains("SELECT")
+    assert !sh.contains("mode=ro")
+    assert !sh.contains("sqlite3")
+    assert !sh.contains("conn")
+}
+
+test "python sqlite connect modes and sql effects" {
+    let ro = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"file:db?immutable=1\", uri=True)\nc.execute(\"SELECT 1\")\nPY"
+    let sc_ro = seg_script(ro)
+    assert sc_ro.effect == .Read
+    assert sc_ro.signals.sqlite_read
+
+    let local = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"db.sqlite\")\nc.execute(\"SELECT 1\")\nPY"
+    let sc_local = seg_script(local)
+    assert sc_local.effect == .Local
+    assert !sc_local.opaque
+    assert sc_local.signals.sqlite_read
+    assert sc_local.signals.file_write
+
+    let ins = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"db.sqlite\")\nc.execute(\"INSERT INTO t VALUES (1)\")\nPY"
+    assert seg_script(ins).effect == .Local
+    assert seg_script(ins).signals.sqlite_write
+
+    let upd = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"db.sqlite\")\nc.execute(\"UPDATE t SET x = 1\")\nPY"
+    assert seg_script(upd).effect == .Local
+    assert seg_script(upd).signals.sqlite_write
+
+    let del = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"db.sqlite\")\nc.execute(\"DELETE FROM t\")\nPY"
+    let sc_del = seg_script(del)
+    assert sc_del.effect == .Destroy
+    assert sc_del.signals.delete
+    assert sc_del.signals.sqlite_write
+
+    let drop = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"db.sqlite\")\nc.execute(\"DROP TABLE t\")\nPY"
+    assert seg_script(drop).effect == .Destroy
+    assert seg_script(drop).signals.delete
+}
+
+test "python file writes deletes and dangerous calls" {
+    let w = "python3 - <<'PY'\nopen(\"out.txt\", \"w\").write(\"x\")\nPY"
+    let sc_w = seg_script(w)
+    assert sc_w.effect == .Local
+    assert sc_w.signals.file_write
+    assert !sc_w.opaque
+
+    let p = "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"out.txt\").write_text(\"x\")\nPY"
+    let sc_p = seg_script(p)
+    assert sc_p.effect == .Local
+    assert sc_p.signals.file_write
+    assert !sc_p.opaque
+
+    let rd = "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"in.txt\").read_text()\nPY"
+    let sc_rd = seg_script(rd)
+    assert sc_rd.effect == .Read
+    assert sc_rd.signals.file_read
+    assert !sc_rd.opaque
+
+    let rm = "python3 - <<'PY'\nimport os\nos.remove(\"x\")\nPY"
+    let sc_rm = seg_script(rm)
+    assert sc_rm.effect == .Destroy
+    assert sc_rm.signals.delete
+    assert !sc_rm.opaque
+
+    let sub = "python3 - <<'PY'\nimport subprocess\nsubprocess.run([\"ls\"])\nPY"
+    let sc_sub = seg_script(sub)
+    assert sc_sub.effect == .Destroy
+    assert sc_sub.signals.process
+
+    let ev = "python3 - <<'PY'\neval(\"1 + 1\")\nPY"
+    assert seg_script(ev).effect == .Destroy
+    assert seg_script(ev).signals.dynamic
+
+    let ex = "python3 - <<'PY'\nexec(\"x = 1\")\nPY"
+    assert seg_script(ex).effect == .Destroy
+    assert seg_script(ex).signals.dynamic
+
+    let unk = "python3 - <<'PY'\nimport definitely_unknown_module\nPY"
+    let sc_unk = seg_script(unk)
+    assert sc_unk.effect == .Destroy
+    assert sc_unk.opaque
+    assert sc_unk.signals.unknown
+
+    let call = "python3 - <<'PY'\nmystery_call(1)\nPY"
+    let sc_call = seg_script(call)
+    assert sc_call.effect == .Destroy
+    assert sc_call.opaque
+    assert sc_call.signals.unknown
+}
+
+test "python heredoc expansion rules and non scripts stay destroy" {
+    let ro = "python3 - <<'PY'\nprint(1)\nPY"
+    let a = parse_shell_action(ro)
+    assert !a.has_opaque
+    assert a.effect == .Read
+    assert a.segments[0].script.is_some()
+
+    let unquoted = "python3 - <<PY\nprint(\"$$X\")\nPY"
+    let b = parse_shell_action(unquoted)
+    assert b.effect == .Destroy
+    assert b.segments[0].script.is_none()
+
+    let tick = "python3 - <<PY\nprint(\"`date`\")\nPY"
+    let c = parse_shell_action(tick)
+    assert c.effect == .Destroy
+    assert c.segments[0].script.is_none()
+
+    let file_arg = "python3 script.py <<'DATA'\nprint(1)\nDATA"
+    let d = parse_shell_action(file_arg)
+    assert d.effect == .Destroy
+    assert d.segments[0].script.is_none()
+
+    let mod = "python3 -m mod <<'PY'\nprint(1)\nPY"
+    let e = parse_shell_action(mod)
+    assert e.effect == .Destroy
+    assert e.segments[0].script.is_none()
+
+    let shc = "sh -c 'print(1)'"
+    let f = parse_shell_action(shc)
+    assert f.effect == .Destroy
+    assert f.segments[0].script.is_none()
+
+    let pipe = "echo 'print(1)' | python3"
+    let g = parse_shell_action(pipe)
+    assert g.effect == .Destroy
+    assert g.segments[1].script.is_none()
+}
+
+test "python heredoc bodies do not leak verbs or check signals" {
+    let cmd = "python3 - <<'PY'\n# git push\nprint(\"npm test\")\n\"blood check\"\nPY"
+    let a = parse_shell_action(cmd)
+    assert a.effect == .Read
+    assert !a.has_opaque
+    assert a.verbs.len() == 0
+    assert !a.is_test
+    assert !a.is_check
+    assert !a.is_push
+    assert !a.is_merge
+    assert !a.is_pr_checks
+    let p = shell_profile(cmd)
+    assert p.verbs.len() == 0
+    assert !p.is_test
+    assert !p.is_push
+    assert !p.is_merge
+    assert !p.is_pr_checks
+    assert verbs(cmd).len() == 0
+    assert first_verb(cmd) == ""
+    assert !is_test_command(cmd)
+    assert !is_push_command(cmd)
+    assert !is_merge_command(cmd)
+    assert !is_pr_checks_command(cmd)
+
+    let cmd2 = "python3 - <<'PY'\nimport os\nos.remove(\"x\")\nPY"
+    assert !is_test_command(cmd2)
+    assert verbs(cmd2).len() == 0
+}
+
+test "python lexical strings and comments do not signal" {
+    let cmd = "python3 - <<'PY'\nimport os\nprint(\"os.remove('x')\")\n# open('x', 'w')\nname = \"eval('x')\"\nPY"
+    let a = parse_shell_action(cmd)
+    assert a.effect == .Read
+    assert !a.has_opaque
+    let sc = seg_script(cmd)
+    assert !sc.signals.delete
+    assert !sc.signals.file_write
+    assert !sc.signals.dynamic
+    assert !sc.opaque
+
+    let defs = "python3 - <<'PY'\ndef helper():\n    return 1\nhelper()\nprint(helper())\nPY"
+    let sdefs = seg_script(defs)
+    assert sdefs.effect == .Read
+    assert !sdefs.opaque
+
+    let net = "python3 - <<'PY'\nimport requests\nrequests.get(\"https://example.com\")\nPY"
+    let snet = seg_script(net)
+    assert snet.effect == .Remote
+    assert snet.signals.network
+}
+
+test "python lexical errors and caps are opaque" {
+    let badq = "python3 - <<'PY'\nprint(\"abc)\nPY"
+    let sq = seg_script(badq)
+    assert sq.opaque
+    assert sq.effect == .Destroy
+    assert sq.signals.unknown
+
+    let badb = "python3 - <<'PY'\nprint((1)\nPY"
+    let sb = seg_script(badb)
+    assert sb.opaque
+    assert sb.effect == .Destroy
+
+    let body = ""
+    while body.len() <= SH_MAX_SCRIPT_BYTES { body.push("a") }
+    let big = "python3 - <<'PY'\n"
+    big.push(body)
+    big.push("\nPY")
+    let a = parse_shell_action(big)
+    assert a.effect == .Destroy
+    assert a.has_opaque
+    let sbig = seg_script(big)
+    assert sbig.opaque
+    assert sbig.source_truncated
+    assert sbig.source.len() == 0
+
+    let many = ""
+    let i: u64 = 0
+    while i < SH_MAX_SCRIPT_TOKENS + 10 { many.push("x "); i += 1 }
+    let tokcmd = "python3 - <<'PY'\n"
+    tokcmd.push(many)
+    tokcmd.push("\nPY")
+    let stok = seg_script(tokcmd)
+    assert stok.opaque
+    assert stok.effect == .Destroy
+}
+
+test "python -c inline argument form" {
+    let cmd = "python3 -c 'import os; print(os.getcwd())'"
+    let a = parse_shell_action(cmd)
+    assert a.effect == .Read
+    assert !a.has_opaque
+    let sc = seg_script(cmd)
+    assert sc.form == .InlineArg
+    assert sc.quoted
+    assert sc.effect == .Read
+    assert !sc.opaque
+    assert sc.source_len > 0
+    let shape = script_shape(sc)
+    assert shape.contains("py:arg:q:")
+    assert !shape.contains("getcwd")
+    assert !shape.contains("import")
+
+    let w = "python3 -c 'open(\"x\", \"w\").write(\"y\")'"
+    assert seg_script(w).effect == .Local
+    assert seg_script(w).signals.file_write
+
+    let rm = "python3 -c 'import os; os.remove(\"x\")'"
+    assert seg_script(rm).effect == .Destroy
+    assert seg_script(rm).signals.delete
+
+    let dyn = "python3 -c \"open($${X})\""
+    let sd = seg_script(dyn)
+    assert sd.opaque || sd.effect == .Destroy
+    assert sd.effect == .Destroy
+}
+
+test "script shapes stay value-free" {
+    let cmd = "python3 - <<'PY'\nimport sqlite3\nc = sqlite3.connect(\"file:/home/user/secret.db?mode=ro\", uri=True)\nc.execute(\"SELECT secret_column FROM private_table\")\nPY"
+    let a = parse_shell_action(cmd)
+    let sc = seg_script(cmd)
+    let s = script_shape(sc)
+    let sh = shell_action_shape(a)
+    let sg = segment_shape(a.segments[0])
+    assert s.contains("sr")
+    assert sg.contains(";s=")
+    assert !s.contains("secret")
+    assert !s.contains("/home/")
+    assert !s.contains("sqlite3")
+    assert !s.contains("SELECT")
+    assert !sh.contains("secret")
+    assert !sh.contains("/home/")
+    assert !sh.contains("SELECT")
+    assert !sg.contains("secret.db")
+    assert !sg.contains("private_table")
+}

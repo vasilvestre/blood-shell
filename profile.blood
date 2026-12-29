@@ -9,9 +9,7 @@ pub struct ShellProfile {
     pub is_pr_checks: bool,
 }
 
-/// Effect of one shell command. Unknown programs and commands that hide or do
-/// something unlisted count as destroy.
-pub fn shell_effect(command: str) -> Effect {
+fn sh_leaf_effect(command: str) -> Effect {
     if command.trim().is_empty() { return .Read }
     if command.contains("$(") || command.contains("`") { return .Destroy }
     let low = ascii_lower(command)
@@ -28,57 +26,11 @@ pub fn shell_effect(command: str) -> Effect {
     eff
 }
 
-/// One parse of a shell command yields the effect, verbs and check signals.
-pub fn shell_profile(command: str) -> ShellProfile {
-    let names = verbs_of_clean(scrub_quotes(strip_heredocs(command)))
-    let is_test = is_test_command(command)
-    let is_push = is_push_command(command)
-    let is_merge = is_merge_command(command)
-    let is_pr_checks = is_pr_checks_command(command)
-    let empty = command.trim().is_empty()
-    let forced = command.contains("$(") || command.contains("`")
-    let eff = if !empty && forced { Effect.Destroy } else { Effect.Read }
-    let classify = !empty && !forced
-    let low = ascii_lower(command)
-    let clean = scrub_quotes(command)
-    for seg in split_segments(clean) {
-        let words = split_words(seg)
-        let start = skip_prefixes(words)
-        if start >= words.len() { continue }
-        let prog = basename(words[start])
-        if classify {
-            let e = classify_program(prog, words, start + 1, low)
-            eff = stronger(eff, e)
-        }
-    }
-    ShellProfile {
-        effect: eff,
-        verbs: names,
-        is_test,
-        is_push,
-        is_merge,
-        is_pr_checks,
-    }
-}
-
-pub fn effect_signature(actions: Vec<Effect>) -> str {
-    let out: str = ""
-    let prev = Effect.Destroy
-    let has_prev = false
-    for e in actions {
-        if !has_prev || e != prev {
-            if has_prev { out.push(",") }
-            out.push(e.name())
-        }
-        prev = e
-        has_prev = true
-    }
-    out
-}
-
-pub fn is_test_command(command: str) -> bool {
-    for v in verbs(command) {
-        if in_words(TEST_VERBS, v) { return true }
+fn sh_leaf_is_test(command: str, names: Vec<str>) -> bool {
+    let ni: u64 = 0
+    while ni < names.len() {
+        if in_words(TEST_VERBS, names[ni]) { return true }
+        ni += 1
     }
     let clean = scrub_quotes(command)
     for seg in split_segments(clean) {
@@ -100,19 +52,101 @@ pub fn is_test_command(command: str) -> bool {
     false
 }
 
+fn sh_leaf_profile(text: str) -> ShLeaf {
+    let names = verbs_of_clean(scrub_quotes(strip_heredocs(text)))
+    let is_test = sh_leaf_is_test(text, names)
+    let is_push = false
+    let is_merge = false
+    let is_pr_checks = false
+    let ni: u64 = 0
+    while ni < names.len() {
+        if names[ni] == "git push" { is_push = true }
+        if names[ni] == "gh pr merge" || names[ni] == "glab mr merge" { is_merge = true }
+        if names[ni] == "gh pr checks" { is_pr_checks = true }
+        ni += 1
+    }
+    ShLeaf {
+        effect: sh_leaf_effect(text),
+        verbs: names,
+        is_test: is_test,
+        is_push: is_push,
+        is_merge: is_merge,
+        is_pr_checks: is_pr_checks,
+    }
+}
+
+fn sh_verbs_of_action(action: ShellAction) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < action.segments.len() {
+        let seg = action.segments[i]
+        if !seg.subshell && seg.cd_target == "none" && !seg.is_swallow {
+            if seg.verb != "" && seg.verb != "subshell" {
+                out.push(seg.verb.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Effect of one shell command. Unknown programs and commands that hide or do
+/// something unlisted count as destroy.
+pub fn shell_effect(command: str) -> Effect {
+    let action = parse_shell_action(command)
+    action.effect
+}
+
+/// One parse of a shell command yields the effect, verbs and check signals.
+pub fn shell_profile(command: str) -> ShellProfile {
+    let action = parse_shell_action(command)
+    let eff = action.effect
+    let is_test = action.is_test
+    let is_push = action.is_push
+    let is_merge = action.is_merge
+    let is_pr_checks = action.is_pr_checks
+    let names = sh_verbs_of_action(action)
+    ShellProfile {
+        effect: eff,
+        verbs: names,
+        is_test: is_test,
+        is_push: is_push,
+        is_merge: is_merge,
+        is_pr_checks: is_pr_checks,
+    }
+}
+
+pub fn effect_signature(actions: Vec<Effect>) -> str {
+    let out: str = ""
+    let prev = Effect.Destroy
+    let has_prev = false
+    for e in actions {
+        if !has_prev || e != prev {
+            if has_prev { out.push(",") }
+            out.push(e.name())
+        }
+        prev = e
+        has_prev = true
+    }
+    out
+}
+
+pub fn is_test_command(command: str) -> bool {
+    let action = parse_shell_action(command)
+    action.is_test
+}
+
 pub fn is_push_command(command: str) -> bool {
-    for v in verbs(command) { if v == "git push" { return true } }
-    false
+    let action = parse_shell_action(command)
+    action.is_push
 }
 
 pub fn is_merge_command(command: str) -> bool {
-    for v in verbs(command) {
-        if v == "gh pr merge" || v == "glab mr merge" { return true }
-    }
-    false
+    let action = parse_shell_action(command)
+    action.is_merge
 }
 
 pub fn is_pr_checks_command(command: str) -> bool {
-    for v in verbs(command) { if v == "gh pr checks" { return true } }
-    false
+    let action = parse_shell_action(command)
+    action.is_pr_checks
 }

@@ -228,6 +228,7 @@ fn sh_flush_word(mut sc: ShScan) {
     sc.token_count += 1
     if sc.token_count > SH_MAX_TOKENS { sc.overflow = true; return }
     sc.acc.has_content = true
+    let was_after_program = sc.acc.seen_program
     let bare = sh_bare_word(raw)
     if sc.acc.cd_pending {
         sc.acc.cd_target = sh_cd_shape(raw)
@@ -241,6 +242,7 @@ fn sh_flush_word(mut sc: ShScan) {
     } else if !sc.acc.seen_program {
         sc.acc.at_prefix = false
         sc.acc.seen_program = true
+        sc.acc.prog = basename(bare)
         if bare == "cd" {
             sc.acc.cd_pending = true
             sc.acc.cd_target = "home"
@@ -254,4 +256,5 @@ fn sh_flush_word(mut sc: ShScan) {
     }
     sh_push_str(mut sc.acc.cmd, raw)
     sc.acc.cmd.push_byte(' ')
+    if was_after_program { sc.acc.args.push(raw) }
 }
