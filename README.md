@@ -1,5 +1,7 @@
 # blood-shell
 
+[![BloodPkg](https://bloodpkg.org/badge/vasilvestre/blood-shell.svg)](https://bloodpkg.org/pkg/vasilvestre/blood-shell/)
+
 A small, deterministic, non-executing shell command parser for Blood.
 It turns compound shell commands into ordered segments, operators and a
 conservative effect model for static trace analysis, discovery and recipe
